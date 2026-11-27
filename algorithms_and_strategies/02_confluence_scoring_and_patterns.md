@@ -1,0 +1,55 @@
+# 🎯 02 — Confluence Scoring, Patterns & AI Sentiment
+
+> **Source Files:** [core/confluence_engine.py](../core/confluence_engine.py) · [core/pattern_detector.py](../core/pattern_detector.py) · [core/sentiment_analyzer.py](../core/sentiment_analyzer.py)
+
+---
+
+## 1. The 15-Point Master Confluence Matrix
+
+No trade is taken from a single indicator. Every candidate is scored across **9 independent checks** (`0` to `15` points):
+
+| # | Layer / Check | Max Points | Scoring Criteria |
+|---|---|---|---|
+| 1 | **Market Regime Alignment** | `2` | `2` if Strong/Weak Trend matches; `1` if Ranging; `0` if Volatile Chop |
+| 2 | **Higher Timeframe (`1d`) Trend** | `1` | `1` if `Close > EMA(55)` (for Long) or `Close < EMA(55)` (for Short) |
+| 3 | **Primary Timeframe Signal** | `3` | `EMA(8/21/55)` alignment + `RSI(14)` + `MACD` histogram + `SuperTrend(10,3)` |
+| 4 | **Lower TF / Candlestick Pattern** | `1` | `1` if bullish/bearish candlestick reversal/continuation pattern detected |
+| 5 | **Volume Confirmation** | `2` | `Volume > 1.5× SMA(20)`, `OBV` confirming direction, `Price` vs `VWAP` |
+| 6 | **AI News Sentiment** | `2` | Finance-enhanced VADER NLP score (`> +0.3` / `< -0.3` = `+1`, `> +0.5` / `< -0.5` = `+2`) |
+| 7 | **Chart Pattern** | `2` | Double Bottom/Top, Swing Breakout confirmation |
+| 8 | **Clear Path Ahead (S/R)** | `1` | `1` if no major Resistance (Long) or Support (Short) blocking immediate move |
+| 9 | **No Earnings Shock Risk** | `1` | `1` if clear of immediate earnings-event uncertainty |
+| | **TOTAL** | **`15`** | |
+
+---
+
+## 2. Trade Grading & Action Matrix
+
+| Score Range | Grade | Decision | Capital Sizing Weight |
+|---|---|---|---|
+| **`12 – 15`** | **`A+`** | `STRONG BUY` / `STRONG SELL` | `1.5×` Base Risk |
+| **`10 – 11`** | **`A`** | `BUY` / `SELL` | `1.0×` Base Risk |
+| **`7 – 9`** | **`B`** | `BUY` / `SELL` *(Minimum Auto-Trade Threshold)* | `0.5×` Base Risk |
+| **`5 – 6`** | **`C`** | `HOLD` (Skipped by Auto-Trader) | `0×` |
+| **`0 – 4`** | **`NO TRADE`** | `NO TRADE` | `0×` |
+
+---
+
+## 3. Candlestick & Chart Patterns (`PatternDetector`)
+
+### Candlestick Patterns (Last 5–10 Candles)
+- **Bullish:** Hammer (`+2`), Bullish Engulfing (`+3`), Morning Star (`+3`), Three White Soldiers (`+3`), Piercing Line (`+2`), Dragonfly Doji (`+2`)
+- **Bearish:** Shooting Star (`+2`), Bearish Engulfing (`+3`), Evening Star (`+3`), Three Black Crows (`+3`), Dark Cloud Cover (`+2`), Gravestone Doji (`+2`)
+- **Neutral:** Doji (`body < 10%` of total candle range)
+
+### Chart Patterns & Levels
+- **Double Bottom** (Bullish reversal: 2 swing lows within `2%`, neckline breakout)
+- **Double Top** (Bearish reversal: 2 swing highs within `2%`, neckline breakdown)
+- **Automatic Swing High/Low Support & Resistance Clustering**
+
+---
+
+## 4. AI News Sentiment (`SentimentAnalyzer`)
+- **100% Free & Offline:** Uses `VADER` enhanced with 30+ financial keywords (`bullish`, `bearish`, `surge`, `plunge`, `breakout`, `upgrade`, `downgrade`, `outperform`, etc.).
+- **Free RSS Feeds:** Yahoo Finance, Economic Times Markets, Moneycontrol, Livemint, BBC Business, CNBC.
+- **Recency Weighting:** Headlines from last `6h = 3×`, `12h = 2×`, `48h = 1×`.

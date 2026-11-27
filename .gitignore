@@ -1,0 +1,23 @@
+# Python cache & compiled files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environments
+venv/
+.venv/
+env/
+
+# Runtime cache, database & logs
+data/cache/
+*.db
+*.sqlite
+*.sqlite3
+data/autotrader_logs.json
+data/autotrader_config.json
+
+# OS / IDE files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
