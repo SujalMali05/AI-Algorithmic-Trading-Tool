@@ -13,7 +13,7 @@ import time
 import threading
 import logging
 from datetime import datetime, time as dt_time
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, asdict, field
 from typing import List, Dict, Optional
 import pytz
 
@@ -30,18 +30,54 @@ from core.fno_engine import FnOEngine, INDEX_SPECS, COMMODITY_SPECS, ALL_FNO_SPE
 from core.paper_trader import PaperTrader
 from core.risk_manager import RiskManager
 from core.sentiment_analyzer import SentimentAnalyzer
+from core.index_breadth_engine import IndexBreadthEngine
 
 logger = logging.getLogger(__name__)
 IST = pytz.timezone("Asia/Kolkata")
 LOG_FILE = os.path.join(DATA_DIR, "autotrader_logs.json")
 CONFIG_FILE = os.path.join(DATA_DIR, "autotrader_config.json")
+LOCK_FILE = os.path.join(DATA_DIR, "autotrader.lock")
+
+
+def _is_pid_running(pid: int) -> bool:
+    """Return True if a process with the given PID is currently alive (Windows & POSIX)."""
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+            SYNCHRONIZE = 0x00100000
+            WAIT_TIMEOUT = 0x00000102
+            k32 = ctypes.windll.kernel32
+            handle = k32.OpenProcess(SYNCHRONIZE, False, int(pid))
+            if not handle:
+                return False
+            try:
+                return k32.WaitForSingleObject(handle, 0) == WAIT_TIMEOUT
+            finally:
+                k32.CloseHandle(handle)
+        except Exception:
+            return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
 
 GRADE_RANK = {"A+": 4, "A": 3, "B": 2, "C": 1, "NO TRADE": 0}
+ALL_TRADING_CATEGORIES = [
+    "NIFTY_OPTIONS",
+    "BANKNIFTY_OPTIONS",
+    "SENSEX_OPTIONS",
+    "COMMODITIES",
+    "NSE_STOCKS",
+]
 
 
 @dataclass
 class AutoTraderConfig:
-    mode: str = "ALL"                  # "NSE_STOCKS", "NIFTY_OPTIONS", "BANKNIFTY_OPTIONS", "SENSEX_OPTIONS", "ALL"
+    mode: str = "ALL"                  # Summary label ("ALL", "NONE", or selected categories)
+    active_categories: List[str] = field(default_factory=lambda: list(ALL_TRADING_CATEGORIES))
     min_grade: str = "B"               # "A+", "A", or "B"
     timeframe: str = "15m"             # "5m", "15m", or "1d"
     interval_seconds: int = 120        # Scan frequency
@@ -54,6 +90,14 @@ class AutoTraderConfig:
     enable_reversal_guardian: bool = True  # Breakeven lock (+15%) + News/Opposite Signal Reversal Exit
     fno_exit_profile: str = "BOTH"     # "BOTH" (Auto Intraday+Swing), "INTRADAY" (-15/+15/+28), "SWING" (-28/+35/+75)
     fno_max_one_per_underlying: bool = True  # Limit 1 active F&O contract per underlying (no overlapping strikes)
+    enable_index_breadth: bool = True  # Weighted constituent breadth boost + fakeout filter for NIFTY/BANKNIFTY/SENSEX
+
+    def is_category_active(self, category: str) -> bool:
+        """Return True only if the given category checkbox is ticked."""
+        cats = getattr(self, "active_categories", None)
+        if cats is not None:
+            return category in cats
+        return self.mode in (category, "ALL")
 
 
 class AutoTrader:
@@ -72,6 +116,7 @@ class AutoTrader:
         self.paper_trader = PaperTrader(initial_capital=PAPER_TRADING_CAPITAL)
         self.risk_manager = RiskManager(capital=PAPER_TRADING_CAPITAL)
         self.sentiment = SentimentAnalyzer()
+        self.breadth_engine = IndexBreadthEngine(self.fetcher)
 
         self._running = False
         self._thread: Optional[threading.Thread] = None
@@ -94,6 +139,13 @@ class AutoTrader:
                     raw = json.load(f)
                 if isinstance(raw, dict):
                     valid_keys = {k: v for k, v in raw.items() if k in AutoTraderConfig.__dataclass_fields__}
+                    if "active_categories" not in valid_keys:
+                        saved_mode = valid_keys.get("mode", "ALL")
+                        valid_keys["active_categories"] = (
+                            list(ALL_TRADING_CATEGORIES)
+                            if saved_mode == "ALL"
+                            else ([saved_mode] if saved_mode in ALL_TRADING_CATEGORIES else [])
+                        )
                     return AutoTraderConfig(**valid_keys)
             except Exception as e:
                 logger.warning(f"Failed loading saved AutoTraderConfig: {e}")
@@ -166,18 +218,18 @@ class AutoTrader:
     @staticmethod
     def get_market_session_mode() -> str:
         """
-        Market data & trading schedule (IST):
-        - 08:50 to 15:50 (Mon-Fri): FULL_MARKET (Equity + Index F&O + Commodities)
-        - 15:50 to 23:00 (Mon-Fri): COMMODITY_ONLY (Stop Equity/Index F&O, fetch only Commodities)
-        - 23:00 to 08:50 or Weekends: CLOSED
+        Real Indian exchange market schedule (IST):
+        - 09:15 to 15:30 (Mon-Fri): FULL_MARKET (NSE/BSE Equity & Index F&O + MCX Commodities)
+        - 09:00 to 09:15 & 15:30 to 23:30 (Mon-Fri): COMMODITY_ONLY (MCX active; Equity & Index F&O closed)
+        - 23:30 to 09:00 or Weekends: CLOSED
         """
         now = datetime.now(IST)
         if now.weekday() >= 5:
             return "CLOSED"
         t = now.time()
-        if dt_time(8, 50) <= t < dt_time(15, 50):
+        if dt_time(9, 15) <= t < dt_time(15, 30):
             return "FULL_MARKET"
-        if dt_time(15, 50) <= t <= dt_time(23, 0):
+        if (dt_time(9, 0) <= t < dt_time(9, 15)) or (dt_time(15, 30) <= t <= dt_time(23, 30)):
             return "COMMODITY_ONLY"
         return "CLOSED"
 
@@ -187,14 +239,228 @@ class AutoTrader:
         if now.weekday() >= 5:  # Sat/Sun
             return False
         t = now.time()
-        return dt_time(8, 50) <= t <= dt_time(15, 50)
+        return dt_time(9, 15) <= t < dt_time(15, 30)
+
+    def _acquire_process_lock(self) -> bool:
+        """Ensure only ONE AutoTrader loop can run across all Python UI servers (FastAPI/Streamlit)."""
+        my_pid = os.getpid()
+        if os.path.exists(LOCK_FILE):
+            try:
+                with open(LOCK_FILE, "r", encoding="utf-8") as f:
+                    raw = f.read().strip()
+                holder_pid = int(raw) if raw else 0
+                if holder_pid and holder_pid != my_pid and _is_pid_running(holder_pid):
+                    return False
+            except Exception:
+                pass
+        try:
+            with open(LOCK_FILE, "w", encoding="utf-8") as f:
+                f.write(str(my_pid))
+        except Exception:
+            pass
+        return True
+
+    def _release_process_lock(self):
+        my_pid = os.getpid()
+        try:
+            if os.path.exists(LOCK_FILE):
+                with open(LOCK_FILE, "r", encoding="utf-8") as f:
+                    raw = f.read().strip()
+                if not raw or int(raw) == my_pid:
+                    os.remove(LOCK_FILE)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _extract_expiry(notes: str) -> Optional[str]:
+        import re
+        m = re.search(r"Expiry[:\s]+([0-9]{1,2}-[A-Za-z]{3}-[0-9]{4})", str(notes or ""), re.IGNORECASE)
+        return m.group(1).strip() if m else None
+
+    def _ensure_live_socket_stream(self) -> None:
+        """Ensure Angel One SmartWebSocketV2 is connected & streaming open position tokens (Paper Mode data only)."""
+        try:
+            from core.broker_angelone import get_angelone_broker
+            brk = get_angelone_broker()
+            if not brk.has_credentials():
+                return
+            extra = []
+            for pos in self.paper_trader.get_open_positions():
+                extra.append((pos.symbol, self._extract_expiry(pos.notes)))
+            ok, msg = brk.start_default_stream(extra_symbols=extra)
+            if ok and not getattr(self, "_ws_boot_logged", False):
+                self._ws_boot_logged = True
+                self._add_log("INFO", f"📡 Live Exchange Socket: {msg}")
+        except Exception as exc:
+            logger.debug("Live socket stream setup skipped: %s", exc)
+
+    def _sl_cooldown_seconds(self) -> int:
+        """Timeframe-aware post-close cooldown: 10 min on 5m, 15 min on 15m, 30 min on 1h/1d."""
+        tf = str(getattr(self.config, "timeframe", "15m") or "15m").lower()
+        if tf == "5m":
+            return 600
+        if tf == "15m":
+            return 900
+        return 1800
+
+    @staticmethod
+    def _infer_directional_bias(symbol: str, side: str = "LONG") -> str:
+        """Infer underlying LONG/SHORT directional bias for an option or equity position."""
+        parts = str(symbol or "").split()
+        pos_side = "SHORT" if str(side).upper() == "SHORT" else "LONG"
+        if len(parts) == 3 and parts[2] in ("CE", "PE") and parts[0] in ALL_FNO_SPECS:
+            opt_type = parts[2]
+            if pos_side == "LONG":
+                return "LONG" if opt_type == "CE" else "SHORT"
+            return "SHORT" if opt_type == "CE" else "LONG"
+        return pos_side
+
+    def _set_post_close_cooldown(self, symbol: str, reason: str, side: str = "LONG") -> None:
+        """Apply short contract cooldown and same-direction underlying cooldown on SL/Reversal."""
+        if not symbol:
+            return
+        cd_secs = self._sl_cooldown_seconds()
+        now_ts = time.time()
+        self._symbol_cooldown[symbol] = now_ts + cd_secs
+        r_low = str(reason or "").lower()
+        if "stop" in r_low or "reversal" in r_low:
+            parts = symbol.split()
+            base_sym = parts[0] if (len(parts) == 3 and parts[2] in ("CE", "PE") and parts[0] in ALL_FNO_SPECS) else symbol
+            bias = self._infer_directional_bias(symbol, side)
+            self._symbol_cooldown[f"{base_sym}:{bias}"] = now_ts + cd_secs
+
+    def _is_in_cooldown(self, key: str, confluence_score: Optional[int] = None) -> bool:
+        """Return True if key is cooling down (Grade A/A+ >= 10/15 bypasses cooldown)."""
+        if confluence_score is not None and confluence_score >= 10:
+            return False
+        return time.time() < self._symbol_cooldown.get(key, 0.0)
+
+    def _monitor_live_ticks_fast(self) -> int:
+        """
+        Real-time 2-second Paper SL/Target & Breakeven monitor powered by Angel One SmartWebSocketV2 ticks.
+        Executes strictly in local PaperTrader SQLite (zero real exchange orders).
+        """
+        session_mode = self.get_market_session_mode()
+        if session_mode == "CLOSED" and not self.config.demo_24_7:
+            return 0
+        allow_eq_idx = (session_mode == "FULL_MARKET") or self.config.demo_24_7
+        allow_comm = True
+
+        try:
+            from core.broker_angelone import get_angelone_broker
+            brk = get_angelone_broker()
+            if not brk.is_logged_in or not getattr(brk, "_ws_connected", False):
+                return 0
+        except Exception:
+            return 0
+
+        open_pos = self.paper_trader.get_open_positions()
+        if not open_pos:
+            return 0
+
+        fast_prices: Dict[str, float] = {}
+        spot_tokens = {"NIFTY": "26000", "BANKNIFTY": "26009", "SENSEX": "99919000"}
+        vix_val = max(float(getattr(self.fno_engine, "_last_vix", 14.0) or 14.0), 10.0)
+
+        for pos in open_pos:
+            sym = pos.symbol
+            parts = sym.split()
+            is_fno = len(parts) == 3 and parts[2] in ("CE", "PE") and parts[0] in ALL_FNO_SPECS
+            if is_fno:
+                idx, strike_str, opt_type = parts[0], parts[1], parts[2]
+                is_comm = idx in COMMODITY_SPECS
+                if (is_comm and not allow_comm) or (not is_comm and not allow_eq_idx):
+                    continue
+
+                # 1. Prefer direct live Angel One WebSocket tick for the exact option contract (NFO/BFO/MCX)
+                new_px: Optional[float] = None
+                exp_str = self._extract_expiry(pos.notes)
+                opt_res = brk.resolve_option_contract(sym, exp_str)
+                if opt_res:
+                    opt_tick = brk.get_live_tick(opt_res[2])
+                    if opt_tick and opt_tick.get("ltp") and float(opt_tick["ltp"]) > 0:
+                        new_px = float(opt_tick["ltp"])
+
+                # 2. Fallback: Spot-anchored Greeks via live Index WebSocket tick
+                if new_px is None and not is_comm:
+                    tok = spot_tokens.get(idx)
+                    tick = brk.get_live_tick(tok) if tok else None
+                    if tick and tick.get("ltp") and float(tick["ltp"]) > 0:
+                        live_spot = float(tick["ltp"])
+                        try:
+                            _, dte = self.fno_engine._next_weekly_expiry(idx)
+                            iv_dec = max(vix_val, 10.0) / 100.0
+                            g = calculate_option_greeks(
+                                live_spot, float(strike_str), dte, iv_dec, option_type=opt_type
+                            )
+                            new_px = float(g["price"])
+                        except Exception:
+                            new_px = None
+
+                if new_px is None or new_px <= 0:
+                    continue
+                if pos.current_price > 0 and (new_px < pos.current_price * 0.40 or new_px > pos.current_price * 2.50):
+                    continue
+                fast_prices[sym] = new_px
+            else:
+                if not allow_eq_idx:
+                    continue
+                resolved = brk.resolve_yfinance_symbol(sym)
+                if not resolved:
+                    continue
+                tick = brk.get_live_tick(resolved[2])
+                if tick and tick.get("ltp") and float(tick["ltp"]) > 0:
+                    new_px = float(tick["ltp"])
+                    if pos.current_price > 0 and (new_px < pos.current_price * 0.40 or new_px > pos.current_price * 2.50):
+                        continue
+                    fast_prices[sym] = new_px
+
+        if not fast_prices:
+            return 0
+
+        side_map = {p.symbol: p.side for p in open_pos}
+        closed_events = self.paper_trader.update_prices(fast_prices)
+        for ev in closed_events:
+            closed_sym = ev.get("symbol", "")
+            reason_txt = str(ev.get("reason", "SL/Target"))
+            if closed_sym:
+                self._set_post_close_cooldown(closed_sym, reason_txt, side=side_map.get(closed_sym, "LONG"))
+            self._add_log(
+                "TRADE",
+                f"⚡ SOCKET AUTO-CLOSED {closed_sym} ({reason_txt}): P&L ₹{ev.get('pnl', 0):,.2f}",
+            )
+
+        # Real-time +15% Breakeven Lock check
+        if getattr(self.config, "enable_reversal_guardian", True):
+            for pos in self.paper_trader.get_open_positions():
+                if pos.symbol in fast_prices and pos.unrealized_pnl_pct >= 15.0 and pos.entry_price > 0:
+                    raw_be = pos.entry_price * 1.005 if pos.side == "LONG" else pos.entry_price * 0.995
+                    be_sl = self.paper_trader._round_tick(raw_be, pos.symbol)
+                    needs_lock = (
+                        (pos.side == "LONG" and pos.stop_loss < be_sl)
+                        or (pos.side == "SHORT" and pos.stop_loss > be_sl)
+                    )
+                    if needs_lock:
+                        self.paper_trader.update_stop_loss(pos.id, be_sl, note_suffix="[BREAKEVEN_LOCKED]")
+                        self._add_log(
+                            "TRADE",
+                            f"🛡️ SOCKET BREAKEVEN LOCKED {pos.symbol}: SL moved to ₹{be_sl:,.2f} (+{pos.unrealized_pnl_pct:.1f}% profit)",
+                        )
+        return len(closed_events)
 
     def start(self):
         if self.is_running:
             return
+        if not self._acquire_process_lock():
+            self._add_log(
+                "WARN",
+                "Auto-Trader is already running in another server process (duplicate start blocked).",
+            )
+            return
         self._running = True
         self._thread = threading.Thread(target=self._run_loop, daemon=True)
         self._thread.start()
+        threading.Thread(target=self._ensure_live_socket_stream, daemon=True).start()
         self._add_log(
             "INFO",
             f"Auto-Trader STARTED (Mode={self.config.mode}, MinGrade={self.config.min_grade}, 24/7Demo={self.config.demo_24_7})",
@@ -202,20 +468,31 @@ class AutoTrader:
 
     def stop(self):
         self._running = False
+        self._release_process_lock()
         self._add_log("INFO", "Auto-Trader STOPPED by user.")
 
     def _run_loop(self):
-        while self._running:
-            try:
-                self.run_cycle()
-            except Exception as e:
-                self._add_log("ERROR", f"Cycle error: {e}")
+        try:
+            self._ensure_live_socket_stream()
+            while self._running:
+                try:
+                    self.run_cycle()
+                except Exception as e:
+                    self._add_log("ERROR", f"Cycle error: {e}")
 
-            # Sleep in 1s increments so stop() responds immediately
-            for _ in range(max(self.config.interval_seconds, 10)):
-                if not self._running:
-                    break
-                time.sleep(1)
+                # Sleep in 1s increments; monitor live WebSocket ticks every 2s for instant SL/Target execution
+                total_wait = max(self.config.interval_seconds, 10)
+                for sec in range(total_wait):
+                    if not self._running:
+                        break
+                    if sec > 0 and sec % 2 == 0:
+                        try:
+                            self._monitor_live_ticks_fast()
+                        except Exception:
+                            pass
+                    time.sleep(1)
+        finally:
+            self._release_process_lock()
 
     def run_cycle(self) -> Dict:
         """
@@ -232,23 +509,23 @@ class AutoTrader:
 
         session_mode = self.get_market_session_mode()
         if not self.config.demo_24_7 and session_mode == "CLOSED":
-            self._add_log("INFO", "Markets Closed (23:00–08:50 IST). Waiting for 08:50 AM IST.")
+            self._add_log("INFO", "Markets Closed (23:30–09:00 IST). Waiting for 09:00 AM IST.")
             return {"status": "MARKET_CLOSED", "trades_placed": 0, "closed": 0}
 
-        # After 15:50 IST till 23:00 IST -> ONLY fetch & trade Commodities (never Equity/Index F&O)
+        # Outside 09:15–15:30 IST (09:00–09:15 & 15:30–23:30) -> ONLY fetch & trade MCX Commodities
         if session_mode == "COMMODITY_ONLY":
             allow_equity_and_index = False
             allow_commodity = True
-            self._add_log("INFO", "Commodity-Only Window (15:50–23:00 IST): Equity & Index F&O data paused.")
+            self._add_log("INFO", "Commodity-Only Window (MCX 09:00–23:30 IST): NSE/BSE Equity & Index F&O closed.")
         elif session_mode == "FULL_MARKET":
             allow_equity_and_index = True
             allow_commodity = True
         else:
-            # demo_24_7 enabled during 23:00-08:50 or weekend
+            # demo_24_7 enabled during 23:30-09:00 or weekend
             allow_equity_and_index = True
             allow_commodity = True
 
-        # 1. Monitor & Update Open Positions (respecting 15:50 cutoff)
+        # 1. Monitor & Update Open Positions (respecting 15:30 NSE/BSE cutoff)
         closed_count = self._monitor_open_positions(allow_equity_and_index, allow_commodity)
 
         # 1a. Smart Reversal Guardian (Breakeven Lock + News/Signal Reversal Exit)
@@ -281,25 +558,25 @@ class AutoTrader:
         open_symbols = {p.symbol for p in open_positions}
         trades_placed = 0
 
-        # 3. Scan Index F&O Options (NIFTY / BANKNIFTY / SENSEX) — only 08:50-15:50 IST
+        # 3. Scan Index F&O Options (NIFTY / BANKNIFTY / SENSEX) — only 09:15-15:30 IST
         if allow_equity_and_index:
-            if self.config.mode in ("NIFTY_OPTIONS", "ALL"):
+            if self.config.is_category_active("NIFTY_OPTIONS"):
                 if self._scan_and_trade_fno("NIFTY", open_symbols):
                     trades_placed += 1
                     self._daily_trades_count += 1
 
-            if self.config.mode in ("BANKNIFTY_OPTIONS", "ALL"):
+            if self.config.is_category_active("BANKNIFTY_OPTIONS"):
                 if self._scan_and_trade_fno("BANKNIFTY", open_symbols):
                     trades_placed += 1
                     self._daily_trades_count += 1
 
-            if self.config.mode in ("SENSEX_OPTIONS", "ALL"):
+            if self.config.is_category_active("SENSEX_OPTIONS"):
                 if self._scan_and_trade_fno("SENSEX", open_symbols):
                     trades_placed += 1
                     self._daily_trades_count += 1
 
-        # 3b. Scan Commodity Options (CRUDEOIL / GOLD / SILVER / NATURALGAS) — 08:50-23:00 IST
-        if allow_commodity and self.config.mode in ("COMMODITIES", "ALL"):
+        # 3b. Scan Commodity Options (CRUDEOIL / GOLD / SILVER / NATURALGAS) — 09:00-23:30 IST
+        if allow_commodity and self.config.is_category_active("COMMODITIES"):
             for comm_sym in COMMODITY_SPECS.keys():
                 if len(self.paper_trader.get_open_positions()) >= self.config.max_open_positions:
                     break
@@ -309,9 +586,9 @@ class AutoTrader:
                     trades_placed += 1
                     self._daily_trades_count += 1
 
-        # 4. Scan NSE Equity Watchlist — only 08:50-15:50 IST (and not during 15:15-15:30 MIS square-off)
+        # 4. Scan NSE Equity Watchlist — only 09:15-15:30 IST (and not during 15:15-15:30 MIS square-off)
         skip_new_mis = getattr(self.config, "mis_intraday_mode", True) and in_sq_off_window
-        if allow_equity_and_index and not skip_new_mis and self.config.mode in ("NSE_STOCKS", "ALL"):
+        if allow_equity_and_index and not skip_new_mis and self.config.is_category_active("NSE_STOCKS"):
             for sym in DEFAULT_WATCHLIST_INDIA[:8]:
                 if len(self.paper_trader.get_open_positions()) >= self.config.max_open_positions:
                     break
@@ -323,6 +600,9 @@ class AutoTrader:
                     trades_placed += 1
                     self._daily_trades_count += 1
                     open_symbols.add(sym)
+
+        if trades_placed > 0:
+            self._ensure_live_socket_stream()
 
         self._add_log("INFO", f"Cycle #{self._cycle_count} finished. New trades: {trades_placed}, Auto-closed: {closed_count}.")
         return {"status": "OK", "trades_placed": trades_placed, "closed": closed_count}
@@ -346,20 +626,45 @@ class AutoTrader:
                     continue
                 if not is_comm and not allow_equity_and_index:
                     continue
-                if idx not in oc_cache:
-                    oc_cache[idx] = self.fno_engine.get_option_chain(idx)
-                df_c = oc_cache[idx].chain_df
-                match = df_c[df_c["Strike"] == float(strike_str)]
-                if not match.empty:
-                    prices[sym] = float(match.iloc[0][f"{opt_type}_LTP"])
-                else:
-                    # Deep ITM/OTM strike outside ±12 table: compute live price directly
+
+                # Prefer live Angel One option contract LTP (SmartWebSocketV2 tick -> REST ltpData)
+                new_px: Optional[float] = None
+                try:
+                    from core.broker_angelone import get_angelone_broker
+                    brk = get_angelone_broker()
+                    if brk.ensure_logged_in():
+                        exp_str = self._extract_expiry(pos.notes)
+                        opt_res = brk.resolve_option_contract(sym, exp_str)
+                        if opt_res:
+                            ao_ltp = brk.get_best_ltp(opt_res[0], opt_res[1], opt_res[2])
+                            if ao_ltp is not None and ao_ltp > 0:
+                                new_px = float(ao_ltp)
+                except Exception:
+                    new_px = None
+
+                if new_px is None or new_px <= 0:
+                    if idx not in oc_cache:
+                        oc_cache[idx] = self.fno_engine.get_option_chain(idx)
                     oc_obj = oc_cache[idx]
-                    iv_val = ALL_FNO_SPECS[idx].get("base_iv", max(oc_obj.india_vix, 10.0)) / 100.0
-                    g = calculate_option_greeks(
-                        oc_obj.spot_price, float(strike_str), oc_obj.days_to_expiry, iv_val, option_type=opt_type
-                    )
-                    prices[sym] = float(g["price"])
+                    if oc_obj.spot_price <= 0 or oc_obj.chain_df.empty:
+                        continue
+                    df_c = oc_obj.chain_df
+                    match = df_c[df_c["Strike"] == float(strike_str)]
+                    if not match.empty:
+                        new_px = float(match.iloc[0][f"{opt_type}_LTP"])
+                    else:
+                        # Deep ITM/OTM strike outside ±12 table: compute live price directly
+                        iv_val = ALL_FNO_SPECS[idx].get("base_iv", max(oc_obj.india_vix, 10.0)) / 100.0
+                        g = calculate_option_greeks(
+                            oc_obj.spot_price, float(strike_str), oc_obj.days_to_expiry, iv_val, option_type=opt_type
+                        )
+                        new_px = float(g["price"])
+
+                # Circuit-breaker: reject >60% single-cycle glitch ticks
+                if pos.current_price > 0 and (new_px < pos.current_price * 0.40 or new_px > pos.current_price * 2.50):
+                    self._add_log("WARN", f"⚠️ Glitch tick ignored for {sym}: ₹{pos.current_price:.2f} -> ₹{new_px:.2f}")
+                    continue
+                prices[sym] = new_px
             else:
                 if not allow_equity_and_index:
                     continue
@@ -370,14 +675,16 @@ class AutoTrader:
         if not prices:
             return 0
 
+        side_map = {p.symbol: p.side for p in open_pos}
         closed_events = self.paper_trader.update_prices(prices)
         for ev in closed_events:
             closed_sym = ev.get("symbol", "")
+            reason_txt = str(ev.get("reason", "SL/Target"))
             if closed_sym:
-                self._symbol_cooldown[closed_sym] = time.time() + 1800  # 30-min re-entry cooldown
+                self._set_post_close_cooldown(closed_sym, reason_txt, side=side_map.get(closed_sym, "LONG"))
             self._add_log(
                 "TRADE",
-                f"AUTO-CLOSED {closed_sym} ({ev.get('reason', 'SL/Target')}): P&L ₹{ev.get('pnl', 0):,.2f}",
+                f"AUTO-CLOSED {closed_sym} ({reason_txt}): P&L ₹{ev.get('pnl', 0):,.2f}",
             )
         return len(closed_events)
 
@@ -435,7 +742,8 @@ class AutoTrader:
 
             # Layer 1: Breakeven Lock at >= +15% unrealized P&L (Entry + 0.5% to cover brokerage)
             if pos.unrealized_pnl_pct >= 15.0 and pos.entry_price > 0:
-                be_sl = round(pos.entry_price * 1.005, 2) if pos.side == "LONG" else round(pos.entry_price * 0.995, 2)
+                raw_be = pos.entry_price * 1.005 if pos.side == "LONG" else pos.entry_price * 0.995
+                be_sl = self.paper_trader._round_tick(raw_be, pos.symbol)
                 needs_lock = (
                     (pos.side == "LONG" and pos.stop_loss < be_sl)
                     or (pos.side == "SHORT" and pos.stop_loss > be_sl)
@@ -482,7 +790,7 @@ class AutoTrader:
                 res = self.paper_trader.close_position(pos.id, exit_px, reason=trigger_reason)
                 if res and "pnl" in res:
                     closed_rev += 1
-                    self._symbol_cooldown[pos.symbol] = time.time() + 1800
+                    self._set_post_close_cooldown(pos.symbol, trigger_reason, side=pos.side)
                     self._reversal_streak.pop(pos.id, None)
                     self._add_log(
                         "WARN",
@@ -519,13 +827,79 @@ class AutoTrader:
         regime = self.regime_detector.detect(df_ind)
         decision = self.confluence.analyze(df=df_ind, df_higher_tf=df_higher, symbol=spec["yf_symbol"])
 
+        eff_score = decision.confluence_score
+        eff_grade = decision.grade.value
+        breadth_note = ""
+
+        # Weighted Index Constituent Breadth Filter & Boost (NIFTY, BANKNIFTY, SENSEX)
+        if getattr(self.config, "enable_index_breadth", True) and IndexBreadthEngine.is_supported(index_symbol):
+            tf = getattr(self.config, "timeframe", "15m")
+            breadth = self.breadth_engine.analyze(index_symbol, interval=tf)
+            if breadth is not None:
+                b_score = breadth.weighted_score
+                breadth_note = f" | Breadth {b_score:+.0f}% ({breadth.breadth_signal})"
+
+                # 1. Fakeout Filter: reject if heavyweights strongly oppose index direction
+                if decision.direction == "LONG" and b_score <= -15.0:
+                    self._add_log(
+                        "WARN",
+                        f"🚫 FAKEOUT BLOCKED {index_symbol} LONG (Score {eff_score}/15): Heavyweights bearish ({b_score:+.1f}%)",
+                    )
+                    return False
+                if decision.direction == "SHORT" and b_score >= 15.0:
+                    self._add_log(
+                        "WARN",
+                        f"🚫 FAKEOUT BLOCKED {index_symbol} SHORT (Score {eff_score}/15): Heavyweights bullish ({b_score:+.1f}%)",
+                    )
+                    return False
+
+                # 2. High-Conviction Boost: upgrade when heavyweights strongly confirm
+                boost = 0
+                if decision.direction == "LONG" and b_score >= 45.0:
+                    boost = 2 if b_score >= 65.0 else 1
+                elif decision.direction == "SHORT" and b_score <= -45.0:
+                    boost = 2 if b_score <= -65.0 else 1
+
+                if boost > 0:
+                    eff_score = min(15, eff_score + boost)
+                    if eff_score >= 12:
+                        eff_grade = "A+"
+                    elif eff_score >= 10:
+                        eff_grade = "A"
+                    elif eff_score >= 7:
+                        eff_grade = "B"
+
         min_req = GRADE_RANK.get(self.config.min_grade, 2)
-        got_rank = GRADE_RANK.get(decision.grade.value, 0)
+        got_rank = GRADE_RANK.get(eff_grade, 0)
 
         if got_rank < min_req or decision.direction == "NONE":
             self._add_log(
                 "SCAN",
-                f"{index_symbol}: Score {decision.confluence_score}/15 (Grade {decision.grade.value}, Regime {regime.regime.value}) — No F&O entry.",
+                f"{index_symbol}: Score {eff_score}/15 (Grade {eff_grade}, Regime {regime.regime.value}{breadth_note}) — No F&O entry.",
+            )
+            return False
+
+        now_ist = datetime.now(IST)
+        tf = getattr(self.config, "timeframe", "15m")
+        ok_quality, q_reason = ConfluenceEngine.passes_quality_filters(
+            decision=decision,
+            is_intraday=(tf in ("5m", "15m", "1h")),
+            effective_score=eff_score,
+            bar_hour_ist=now_ist.hour,
+            bar_minute_ist=now_ist.minute,
+            is_mcx=(index_symbol in COMMODITY_SPECS),
+        )
+        if not ok_quality:
+            self._add_log(
+                "SCAN",
+                f"{index_symbol}: {q_reason}{breadth_note} — Entry skipped.",
+            )
+            return False
+
+        if self._is_in_cooldown(f"{index_symbol}:{decision.direction}", eff_score):
+            self._add_log(
+                "SCAN",
+                f"{index_symbol} {decision.direction}: Short SL cooldown active (Score {eff_score}/15 < 10) — Entry skipped.",
             )
             return False
 
@@ -533,20 +907,43 @@ class AutoTrader:
             index_symbol=index_symbol,
             spot_direction=decision.direction,
             regime_name=regime.regime.value,
-            confluence_score=decision.confluence_score,
-            grade=decision.grade.value,
+            confluence_score=eff_score,
+            grade=eff_grade,
             lots=self.config.lots_per_fno_trade,
             exit_profile=getattr(self.config, "fno_exit_profile", "BOTH"),
         )
-        if not setup or setup.contract_name in open_symbols or setup.entry_premium < 0.50:
+        if not setup or setup.entry_premium < 0.50:
             return False
-        if time.time() < self._symbol_cooldown.get(setup.contract_name, 0):
+
+        # Re-check fresh SQLite open positions immediately before placing order to prevent duplicates
+        fresh_open = {p.symbol for p in self.paper_trader.get_open_positions()}
+        open_symbols.update(fresh_open)
+        if setup.contract_name in open_symbols:
             return False
+        if getattr(self.config, "fno_max_one_per_underlying", True):
+            if any(sym.startswith(f"{index_symbol} ") for sym in fresh_open):
+                return False
+        if self._is_in_cooldown(setup.contract_name, eff_score):
+            return False
+
+        # Enforce whole-lot affordability (e.g., GOLD/SILVER high premium contracts)
+        qty = setup.quantity
+        lot_cost = setup.lot_size * setup.entry_premium
+        available_cash = float(self.paper_trader.cash) * 0.90
+        if qty * setup.entry_premium > available_cash and lot_cost > 0:
+            max_whole_lots = int(available_cash // lot_cost)
+            if max_whole_lots < 1:
+                self._add_log(
+                    "WARN",
+                    f"Skipped {setup.contract_name}: 1 whole lot (x{setup.lot_size} @ ₹{setup.entry_premium:.2f} = ₹{lot_cost:,.0f}) exceeds available cash.",
+                )
+                return False
+            qty = max_whole_lots * setup.lot_size
 
         order = self.paper_trader.place_order(
             symbol=setup.contract_name,
             side=setup.action,
-            quantity=setup.quantity,
+            quantity=qty,
             order_type="MARKET",
             price=setup.entry_premium,
             stop_loss=setup.stop_loss_premium,
@@ -555,13 +952,14 @@ class AutoTrader:
             target_3=round(setup.entry_premium * 5.0, 2) if setup.action == "BUY" else 0.0,
             grade=setup.grade,
             confluence_score=setup.confluence_score,
-            notes=f"Auto-Trader F&O | {setup.strategy_name} | Expiry {setup.expiry_date}",
+            notes=f"Auto-Trader F&O | {setup.strategy_name} | Expiry {setup.expiry_date}{breadth_note}",
         )
         if order.status == "FILLED":
             open_symbols.add(setup.contract_name)
+            actual_lots = qty // max(setup.lot_size, 1)
             self._add_log(
                 "TRADE",
-                f"AUTO-EXECUTED {setup.action} {setup.contract_name} x{setup.quantity} ({setup.strategy_name}) @ ₹{setup.entry_premium:.2f} | SL ₹{setup.stop_loss_premium:.2f} | T1 ₹{setup.target_1_premium:.2f}",
+                f"AUTO-EXECUTED {setup.action} {setup.contract_name} x{qty} ({actual_lots} lot{'s' if actual_lots != 1 else ''}, {setup.strategy_name}) @ ₹{setup.entry_premium:.2f} | SL ₹{setup.stop_loss_premium:.2f} | T1 ₹{setup.target_1_premium:.2f}",
             )
             return True
         return False
@@ -578,6 +976,18 @@ class AutoTrader:
         got_rank = GRADE_RANK.get(decision.grade.value, 0)
 
         if got_rank < min_req or decision.direction not in ("LONG", "SHORT"):
+            return False
+
+        if self._is_in_cooldown(f"{symbol}:{decision.direction}", decision.confluence_score) or self._is_in_cooldown(symbol, decision.confluence_score):
+            return False
+
+        tf = getattr(self.config, "timeframe", "15m")
+        ok_quality, _ = ConfluenceEngine.passes_quality_filters(
+            decision=decision,
+            is_intraday=(tf in ("5m", "15m", "1h")),
+            effective_score=decision.confluence_score,
+        )
+        if not ok_quality:
             return False
 
         pos_size = self.risk_manager.calculate_position_size(

@@ -21,13 +21,13 @@ import yfinance as yf
 
 logger = logging.getLogger(__name__)
 
-# Lot sizes & step sizes for major NSE indices (configurable)
+# Official NSE / BSE / MCX lot multipliers (P&L / margin per ₹1 quote move per 1 lot)
 INDEX_SPECS = {
     "NIFTY": {
         "yf_symbol": "^NSEI",
         "nse_symbol": "NIFTY",
         "step": 50,
-        "lot_size": 75,
+        "lot_size": 65,
         "name": "NIFTY 50",
     },
     "BANKNIFTY": {
@@ -41,7 +41,7 @@ INDEX_SPECS = {
         "yf_symbol": "NIFTY_FIN_SERVICE.NS",
         "nse_symbol": "FINNIFTY",
         "step": 50,
-        "lot_size": 65,
+        "lot_size": 60,
         "name": "FIN NIFTY",
     },
     "SENSEX": {
@@ -60,19 +60,71 @@ COMMODITY_SPECS = {
     },
     "GOLD": {
         "yf_symbol": "GC=F", "nse_symbol": "GOLD", "step": 100,
-        "name": "MCX Gold (INR/10g)", "lot_size": 10, "is_commodity": True, "mcx_unit": "10g", "base_iv": 18.0,
+        "name": "MCX Gold (INR/10g)", "lot_size": 100, "is_commodity": True, "mcx_unit": "10g", "base_iv": 18.0,
     },
     "SILVER": {
         "yf_symbol": "SI=F", "nse_symbol": "SILVER", "step": 500,
-        "name": "MCX Silver (INR/kg)", "lot_size": 5, "is_commodity": True, "mcx_unit": "1kg", "base_iv": 28.0,
+        "name": "MCX Silver (INR/kg)", "lot_size": 30, "is_commodity": True, "mcx_unit": "1kg", "base_iv": 28.0,
     },
     "NATURALGAS": {
         "yf_symbol": "NG=F", "nse_symbol": "NATURALGAS", "step": 5,
-        "name": "MCX Natural Gas (INR/mmBtu)", "lot_size": 250, "is_commodity": True, "mcx_unit": "mmbtu", "base_iv": 55.0,
+        "name": "MCX Natural Gas (INR/mmBtu)", "lot_size": 1250, "is_commodity": True, "mcx_unit": "mmbtu", "base_iv": 55.0,
     },
 }
 
 ALL_FNO_SPECS = {**INDEX_SPECS, **COMMODITY_SPECS}
+
+
+def get_exchange_tick_size(index_symbol: str) -> float:
+    """Return official NSE / BSE / MCX option price tick size."""
+    idx = str(index_symbol or "").strip().upper()
+    if idx in ("GOLD", "SILVER"):
+        return 0.50
+    if idx == "CRUDEOIL":
+        return 0.10
+    return 0.05
+
+
+def round_to_tick(price: float, tick_size: float = 0.05) -> float:
+    """Round price to the nearest valid exchange tick increment."""
+    tick = tick_size if tick_size and tick_size > 0 else 0.05
+    rounded = round(round(float(price) / tick) * tick, 2)
+    return max(tick, rounded)
+
+
+def get_exchange_lot_size(index_symbol: str, expiry_date: Optional[str] = None) -> int:
+    """
+    Resolve official NSE / BSE / MCX lot size (quote multiplier per 1 lot).
+    Prefers live Angel One OpenAPIScripMaster for the exact contract & expiry,
+    falling back to verified 2026 ALL_FNO_SPECS defaults.
+    """
+    idx = str(index_symbol or "").strip().upper()
+    spec = ALL_FNO_SPECS.get(idx)
+    if spec is None:
+        return 1
+
+    default_lot = int(spec["lot_size"])
+    try:
+        from core.broker_angelone import get_angelone_broker
+
+        broker = get_angelone_broker()
+        if idx in COMMODITY_SPECS:
+            exch, itype = "MCX", "OPTFUT"
+        elif idx == "SENSEX":
+            exch, itype = "BFO", "OPTIDX"
+        else:
+            exch, itype = "NFO", "OPTIDX"
+
+        ao_lot = broker.get_lot_size(exch, idx, itype, expiry_str=expiry_date or "")
+        if ao_lot is not None and ao_lot > 0:
+            # Angel One encodes standard MCX GOLD (1 kg) lotsize as 1 while option LTP is quoted per 10g (100x multiplier)
+            if idx == "GOLD" and ao_lot == 1:
+                return 100
+            return int(ao_lot)
+    except Exception:
+        pass
+
+    return default_lot
 
 
 # ════════════════════════════════════════════════════════
@@ -219,6 +271,8 @@ class FnOEngine:
         self._cache: Dict[str, Tuple[float, OptionChainSummary]] = {}
         self._cache_ttl = 60  # seconds
         self._usdinr_cache: Tuple[float, float] = (0.0, 84.5)
+        self._last_valid_spot: Dict[str, float] = {}
+        self._last_vix: float = 14.0
 
     def _get_usdinr(self) -> float:
         """Fetch live USD/INR exchange rate (cached 5 min)."""
@@ -239,38 +293,71 @@ class FnOEngine:
         """Fetch latest spot price (converted to MCX INR for commodities) and India VIX."""
         idx = index_symbol.upper()
         spec = ALL_FNO_SPECS.get(idx, INDEX_SPECS["NIFTY"])
-        defaults = {
-            "NIFTY": 24000.0, "BANKNIFTY": 51500.0, "SENSEX": 79000.0, "FINNIFTY": 23500.0,
-            "CRUDEOIL": 7000.0, "GOLD": 97000.0, "SILVER": 85000.0, "NATURALGAS": 260.0,
-        }
-        spot = defaults.get(idx, 24000.0)
-        vix = 14.0
+        spot = self._last_valid_spot.get(idx, 0.0)
+        vix = self._last_vix
 
+        # Prefer real-time Angel One SmartAPI spot / MCX Futures & VIX when connected
+        ao_spot_ok = False
+        ao_vix_ok = False
         try:
-            ticker = yf.Ticker(spec["yf_symbol"])
-            hist = ticker.history(period="5d", interval="1d")
-            if not hist.empty:
-                raw_spot = float(hist["Close"].iloc[-1])
+            from core.broker_angelone import get_angelone_broker
+            broker = get_angelone_broker()
+            if broker.ensure_logged_in():
                 if spec.get("is_commodity"):
-                    usdinr = self._get_usdinr()
-                    unit = spec.get("mcx_unit", "barrel")
-                    if unit == "10g":
-                        spot = (raw_spot / 31.1035) * 10.0 * usdinr
-                    elif unit == "1kg":
-                        spot = (raw_spot / 31.1035) * 1000.0 * usdinr
-                    else:
-                        spot = raw_spot * usdinr
+                    exp_str, _ = self._next_weekly_expiry(idx)
+                    resolved = broker.resolve_mcx_future(idx, min_expiry_str=exp_str)
                 else:
-                    spot = raw_spot
-        except Exception as e:
-            logger.warning(f"Failed fetching spot for {index_symbol}: {e}")
+                    resolved = broker.resolve_yfinance_symbol(spec["yf_symbol"])
 
-        try:
-            vix_hist = yf.Ticker("^INDIAVIX").history(period="5d", interval="1d")
-            if not vix_hist.empty:
-                vix = float(vix_hist["Close"].iloc[-1])
+                if resolved is not None:
+                    ao_spot = broker.get_best_ltp(*resolved)
+                    if ao_spot is not None and ao_spot > 0:
+                        spot = float(ao_spot)
+                        self._last_valid_spot[idx] = spot
+                        ao_spot_ok = True
+
+                vix_res = broker.resolve_yfinance_symbol("^INDIAVIX")
+                if vix_res is not None:
+                    ao_vix = broker.get_best_ltp(*vix_res)
+                    if ao_vix is not None and ao_vix > 0:
+                        vix = float(ao_vix)
+                        self._last_vix = vix
+                        ao_vix_ok = True
         except Exception:
             pass
+
+        if not ao_spot_ok:
+            try:
+                ticker = yf.Ticker(spec["yf_symbol"])
+                hist = ticker.history(period="5d", interval="1d")
+                if not hist.empty:
+                    raw_spot = float(hist["Close"].iloc[-1])
+                    if raw_spot > 0:
+                        if spec.get("is_commodity"):
+                            usdinr = self._get_usdinr()
+                            unit = spec.get("mcx_unit", "barrel")
+                            if unit == "10g":
+                                spot = (raw_spot / 31.1035) * 10.0 * usdinr
+                            elif unit == "1kg":
+                                spot = (raw_spot / 31.1035) * 1000.0 * usdinr
+                            else:
+                                spot = raw_spot * usdinr
+                        else:
+                            spot = raw_spot
+                        self._last_valid_spot[idx] = spot
+            except Exception as e:
+                logger.warning(f"Failed fetching spot for {index_symbol}: {e} (keeping last valid spot ₹{spot:,.2f})")
+
+        if not ao_vix_ok:
+            try:
+                vix_hist = yf.Ticker("^INDIAVIX").history(period="5d", interval="1d")
+                if not vix_hist.empty:
+                    vix_val = float(vix_hist["Close"].iloc[-1])
+                    if vix_val > 0:
+                        vix = vix_val
+                        self._last_vix = vix
+            except Exception:
+                pass
 
         return round(spot, 2), round(vix, 2)
 
@@ -316,17 +403,60 @@ class FnOEngine:
     @staticmethod
     def _next_weekly_expiry(index_symbol: str) -> Tuple[str, float]:
         """
-        Compute upcoming expiry:
-        - Commodities: Official MCX contract calendar (auto-rolled if <= 2 DTE)
-        - SENSEX: Friday (rolled to next week on expiry day to avoid 0-DTE theta crush)
-        - NIFTY / BANKNIFTY / FINNIFTY: Thursday (rolled to next week on expiry day)
+        Compute upcoming expiry using real exchange contract dates from Angel One
+        OpenAPIScripMaster first, with updated 2025/2026 exchange calendar fallback:
+        - NIFTY: Weekly Tuesday (NFO OPTIDX)
+        - BANKNIFTY: Monthly last Tuesday (NFO OPTIDX)
+        - SENSEX: Weekly Thursday (BFO OPTIDX)
+        - Commodities: Official MCX OPTFUT calendar (auto-rolled if <= 2 DTE)
         """
         now = datetime.now()
         sym = index_symbol.upper()
+
+        # 1. Try real exchange expiry dates from Angel One Scrip Master
+        try:
+            from core.broker_angelone import get_angelone_broker
+            broker = get_angelone_broker()
+            if sym in COMMODITY_SPECS:
+                exch, itype, min_days = "MCX", "OPTFUT", 2.0
+                close_hour = 23.0
+            elif sym == "SENSEX":
+                exch, itype, min_days = "BFO", "OPTIDX", 1.0
+                close_hour = 15.5
+            else:
+                exch, itype, min_days = "NFO", "OPTIDX", 1.0
+                close_hour = 15.5
+
+            expiries = broker.get_upcoming_expiries(exch, sym, itype)
+            for exp_str in expiries:
+                exp_dt = datetime.strptime(exp_str, "%d-%b-%Y")
+                days_ahead = (exp_dt.date() - now.date()).days
+                dte = days_ahead + (close_hour - now.hour) / 24.0
+                if days_ahead >= int(min_days) and dte > 0.5:
+                    return exp_str, round(max(dte, 1.0), 2)
+        except Exception:
+            pass
+
+        # 2. Fallback calendar if Scrip Master is unavailable
         if sym in COMMODITY_SPECS:
             return FnOEngine._next_mcx_expiry(sym, now)
 
-        target_wd = 4 if sym == "SENSEX" else 3  # Friday for SENSEX, Thursday for NSE indices
+        if sym == "BANKNIFTY":
+            # Monthly last Tuesday
+            year, month = now.year, now.month
+            for _ in range(3):
+                next_m = month + 1 if month < 12 else 1
+                next_y = year if month < 12 else year + 1
+                last_day = datetime(next_y, next_m, 1) - timedelta(days=1)
+                while last_day.weekday() != 1:  # Tuesday
+                    last_day -= timedelta(days=1)
+                days_ahead = (last_day.date() - now.date()).days
+                if days_ahead >= 1:
+                    dte = max(days_ahead + (15.5 - now.hour) / 24.0, 1.0)
+                    return last_day.strftime("%d-%b-%Y"), round(dte, 2)
+                month, year = next_m, next_y
+
+        target_wd = 3 if sym == "SENSEX" else 1  # Thursday for SENSEX, Tuesday for NIFTY/FINNIFTY
         days_ahead = (target_wd - now.weekday()) % 7
         if days_ahead == 0:
             days_ahead = 7  # Roll on expiry day to avoid 0-DTE theta crush
@@ -353,21 +483,121 @@ class FnOEngine:
                 return cached_summary
 
         spot, vix = self.get_spot_and_vix(idx)
+        if spot <= 0:
+            return OptionChainSummary(
+                symbol=idx, spot_price=0.0, atm_strike=0, expiry_date="",
+                days_to_expiry=0.0, india_vix=vix, total_ce_oi=0, total_pe_oi=0,
+                pcr_oi=1.0, pcr_chg_oi=1.0, max_pain_strike=0,
+                resistance_strikes=[], support_strikes=[], oi_sentiment="NEUTRAL",
+                data_source="UNAVAILABLE", chain_df=pd.DataFrame(),
+                timestamp=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            )
         spec = ALL_FNO_SPECS[idx]
         step = spec["step"]
         atm_raw = round(spot / step) * step
         atm = int(atm_raw) if step >= 1 and float(step).is_integer() else round(atm_raw, 2)
 
-        # Try live NSE API (only for NSE indices)
+        # 1. Try Angel One Live Exchange Option Chain first (works for NFO, BFO, and MCX!)
+        ao_chain = self._fetch_angelone_live_chain(idx, spec, spot, vix, atm, num_strikes)
+        if ao_chain is not None:
+            self._cache[idx] = (now_ts, ao_chain)
+            return ao_chain
+
+        # 2. Try live NSE API (only for NSE indices)
         live_result = self._fetch_nse_live_chain(idx, spec, spot, vix, num_strikes)
         if live_result is not None:
             self._cache[idx] = (now_ts, live_result)
             return live_result
 
-        # Fallback: Synthetic Option Chain anchored to LIVE spot & LIVE India VIX
+        # 3. Fallback: Synthetic Option Chain anchored to LIVE spot & LIVE India VIX
         synthetic = self._build_synthetic_chain(idx, spec, spot, vix, atm, num_strikes)
         self._cache[idx] = (now_ts, synthetic)
         return synthetic
+
+    def _fetch_angelone_live_chain(
+        self, idx: str, spec: dict, spot: float, vix: float, atm: int, num_strikes: int
+    ) -> Optional[OptionChainSummary]:
+        """
+        Build Option Chain from real Angel One exchange quotes (`getMarketData FULL` + WebSocket ticks)
+        across NFO, BFO, and MCX. Uses Black-Scholes only for analytical Delta/Theta (or unquoted tail strikes).
+        """
+        try:
+            from core.broker_angelone import get_angelone_broker
+
+            broker = get_angelone_broker()
+            if not broker.ensure_logged_in():
+                return None
+
+            step = spec["step"]
+            expiry_str, dte = self._next_weekly_expiry(idx)
+            strikes = [
+                int(round(atm + i * step)) if step >= 1 and float(step).is_integer() else round(atm + i * step, 2)
+                for i in range(-num_strikes, num_strikes + 1)
+            ]
+            strikes = [s for s in strikes if s > 0]
+            if not strikes:
+                return None
+
+            snap = broker.get_option_chain_snapshot(idx, expiry_str, strikes)
+            if not snap:
+                return None
+
+            # Verify we have real non-zero quotes near ATM
+            live_count = sum(1 for v in snap.values() if float(v.get("ltp") or 0) > 0)
+            if live_count < 2:
+                return None
+
+            base_iv = spec.get("base_iv", max(vix, 10.0)) / 100.0
+            tick = get_exchange_tick_size(idx)
+            rows = []
+
+            for strike in strikes:
+                dist_steps = (strike - spot) / step
+                ce_iv = base_iv + 0.004 * abs(dist_steps)
+                pe_iv = base_iv + 0.005 * abs(dist_steps) + (0.01 if dist_steps < 0 else 0.0)
+                ce_g = calculate_option_greeks(spot, strike, dte, ce_iv, option_type="CE")
+                pe_g = calculate_option_greeks(spot, strike, dte, pe_iv, option_type="PE")
+
+                ce_live = snap.get((int(round(strike)), "CE"), {})
+                pe_live = snap.get((int(round(strike)), "PE"), {})
+
+                ce_ltp_raw = float(ce_live.get("ltp") or 0.0)
+                pe_ltp_raw = float(pe_live.get("ltp") or 0.0)
+                ce_ltp = round_to_tick(ce_ltp_raw, tick) if ce_ltp_raw > 0 else round_to_tick(ce_g["price"], tick)
+                pe_ltp = round_to_tick(pe_ltp_raw, tick) if pe_ltp_raw > 0 else round_to_tick(pe_g["price"], tick)
+
+                ce_oi = int(ce_live.get("oi") or 0)
+                pe_oi = int(pe_live.get("oi") or 0)
+                ce_vol = int(ce_live.get("volume") or 0)
+                pe_vol = int(pe_live.get("volume") or 0)
+                ce_chg = int(round(float(ce_live.get("net_change") or 0.0)))
+                pe_chg = int(round(float(pe_live.get("net_change") or 0.0)))
+
+                rows.append({
+                    "CE_OI": ce_oi,
+                    "CE_Chg_OI": ce_chg,
+                    "CE_Vol": ce_vol,
+                    "CE_IV": round(ce_iv * 100, 2),
+                    "CE_Delta": ce_g["delta"],
+                    "CE_Theta": ce_g["theta"],
+                    "CE_LTP": ce_ltp,
+                    "Strike": strike,
+                    "PE_LTP": pe_ltp,
+                    "PE_Theta": pe_g["theta"],
+                    "PE_Delta": pe_g["delta"],
+                    "PE_IV": round(pe_iv * 100, 2),
+                    "PE_Vol": pe_vol,
+                    "PE_Chg_OI": pe_chg,
+                    "PE_OI": pe_oi,
+                })
+
+            df_chain = pd.DataFrame(rows)
+            return self._summarize_chain(
+                idx, spot, atm, expiry_str, dte, vix, df_chain, "ANGELONE_LIVE"
+            )
+        except Exception as e:
+            logger.debug(f"Angel One live option chain fallback for {idx}: {e}")
+            return None
 
     def _fetch_nse_live_chain(
         self, idx: str, spec: dict, spot_fallback: float, vix: float, num_strikes: int
@@ -521,7 +751,7 @@ class FnOEngine:
     ) -> OptionChainSummary:
         total_ce_oi = int(df_chain["CE_OI"].sum())
         total_pe_oi = int(df_chain["PE_OI"].sum())
-        pcr_oi = round(total_pe_oi / max(total_ce_oi, 1), 2)
+        pcr_oi = round(total_pe_oi / total_ce_oi, 2) if total_ce_oi > 0 else 1.0
 
         ce_chg_sum = int(df_chain["CE_Chg_OI"].sum())
         pe_chg_sum = int(df_chain["PE_Chg_OI"].sum())
@@ -613,7 +843,7 @@ class FnOEngine:
 
         atm = oc.atm_strike
         step = spec["step"]
-        lot_size = spec["lot_size"]
+        lot_size = get_exchange_lot_size(idx, oc.expiry_date)
         qty = lots * lot_size
         reasons = []
 
@@ -674,19 +904,22 @@ class FnOEngine:
         profile_tag = "INTRADAY" if use_intraday else "SWING"
         strategy_labeled = f"{strategy} [{profile_tag}]"
 
+        tick = get_exchange_tick_size(idx)
+        ltp = round_to_tick(ltp, tick)
+
         if action == "BUY":
             if use_intraday:
-                sl = round(min(ltp * 0.85, ltp - 0.05), 2)   # -15% SL
-                t1 = round(ltp * 1.15, 2)                    # +15% T1
-                t2 = round(ltp * 1.28, 2)                    # +28% T2
+                sl = round_to_tick(min(ltp * 0.85, ltp - tick), tick)   # -15% SL
+                t1 = round_to_tick(ltp * 1.20, tick)                    # +20% T1 (1.33R)
+                t2 = round_to_tick(ltp * 1.38, tick)                    # +38% T2 (2.53R)
             else:
-                sl = round(min(ltp * 0.72, ltp - 0.05), 2)   # -28% SL
-                t1 = round(ltp * 1.35, 2)                    # +35% T1
-                t2 = round(ltp * 1.75, 2)                    # +75% T2
+                sl = round_to_tick(min(ltp * 0.72, ltp - tick), tick)   # -28% SL
+                t1 = round_to_tick(ltp * 1.35, tick)                    # +35% T1
+                t2 = round_to_tick(ltp * 1.75, tick)                    # +75% T2
         else:
-            sl = round(ltp * 1.35, 2)                 # 35% SL for option seller
-            t1 = round(max(ltp * 0.65, 0.05), 2)
-            t2 = round(max(ltp * 0.35, 0.05), 2)
+            sl = round_to_tick(ltp * 1.35, tick)                        # 35% SL for option seller
+            t1 = round_to_tick(max(ltp * 0.65, tick), tick)
+            t2 = round_to_tick(max(ltp * 0.35, tick), tick)
 
         contract_name = f"{idx} {target_strike} {opt_type}"
 

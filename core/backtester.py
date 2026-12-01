@@ -108,15 +108,37 @@ class Backtester:
     slippage/commissions, trailing stops, and comprehensive portfolio analytics.
     """
 
+    _SYMBOL_ALIASES: Dict[str, str] = {
+        "NIFTY": "^NSEI",
+        "NIFTY50": "^NSEI",
+        "NIFTY 50": "^NSEI",
+        "BANKNIFTY": "^NSEBANK",
+        "BANK NIFTY": "^NSEBANK",
+        "SENSEX": "^BSESN",
+        "VIX": "^INDIAVIX",
+        "INDIAVIX": "^INDIAVIX",
+        "GOLD": "GC=F",
+        "SILVER": "SI=F",
+        "CRUDEOIL": "CL=F",
+        "NATURALGAS": "NG=F",
+    }
+
+    _LEVERAGED_UNDERLYINGS = {"^NSEI", "^NSEBANK", "^BSESN", "GC=F", "SI=F", "CL=F", "NG=F"}
+
     def __init__(self, initial_capital: float = 1000000, commission: float = 0.0003):
         """
         Initialize the Backtesting engine.
-        :param initial_capital: Starting capital (default ₹1,000,000 / $10,000)
+        :param initial_capital: Starting capital (default ₹1,000,000)
         :param commission: Brokerage/commission rate per transaction (default 0.03% = 0.0003)
         """
         self.initial_capital = float(initial_capital)
         self.commission = float(commission)
         self.confluence_engine = None
+
+    @classmethod
+    def _resolve_symbol(cls, symbol: str) -> str:
+        clean = str(symbol or "").strip().upper()
+        return cls._SYMBOL_ALIASES.get(clean, clean)
 
     def _get_confluence_engine(self):
         """Lazily initialize or retrieve the ConfluenceEngine instance."""
@@ -156,20 +178,7 @@ class Backtester:
         min_confluence_score: int = 7,
     ) -> BacktestResult:
         """
-        Run a full backtest on historical data.
-
-        Algorithm:
-        1. Fetch historical data using DataFetcher
-        2. For each candle (after warmup period of 200 candles):
-           a. Calculate all indicators
-           b. Detect regime
-           c. Run confluence engine
-           d. If signal meets threshold, simulate entry
-           e. For open positions, check stop-loss and targets
-           f. Record trades and equity
-        3. Close any remaining open positions at end
-        4. Calculate all statistics
-        5. Return BacktestResult
+        Run a full backtest on historical data mirroring AutoTrader Confluence + Exit rules.
         """
         global DataFetcher
         if DataFetcher is None:
@@ -179,32 +188,55 @@ class Backtester:
             except ImportError:
                 pass
 
-        # 1. Fetch historical data
+        display_symbol = str(symbol or "").strip().upper()
+        fetch_symbol = self._resolve_symbol(display_symbol)
+        iv = str(interval or "1d").strip().lower()
+        per = str(period or "6mo").strip().lower()
+
+        # Clamp period to supported intraday history so Yahoo/Broker never silently fail empty
+        fetch_period = per
+        if iv in ("1m", "5m") and per not in ("1d", "5d"):
+            fetch_period = "5d"
+        elif iv == "15m" and per in ("3mo", "6mo", "1y", "2y"):
+            fetch_period = "60d"
+        elif iv == "1h" and per == "2y":
+            fetch_period = "1y"
+
+        # 1. Fetch historical primary & higher-timeframe (MTF) data
         df = pd.DataFrame()
+        df_higher_tf = pd.DataFrame()
         if DataFetcher is not None:
             try:
                 fetcher = DataFetcher()
-                df = fetcher.get_stock_data(symbol, period=period, interval=interval)
+                df = fetcher.get_stock_data(fetch_symbol, period=fetch_period, interval=iv)
+                if iv in ("5m", "15m", "1h"):
+                    htf_period = "1y" if fetch_period in ("3mo", "6mo", "1y", "2y") else "6mo"
+                    df_higher_tf = fetcher.get_stock_data(fetch_symbol, period=htf_period, interval="1d")
             except Exception as e:
-                print(f"[Backtester] Warning fetching data for {symbol}: {e}")
+                print(f"[Backtester] Warning fetching data for {display_symbol}: {e}")
                 df = pd.DataFrame()
 
         # Handle edge case: empty data or fetch failure
-        if df is None or df.empty or len(df) < 10:
-            print(f"[Backtester] Not enough historical data found for {symbol} ({period}).")
-            return self._create_empty_result(symbol, period, strategy_name)
+        if df is None or df.empty or len(df) < 15:
+            print(f"[Backtester] Not enough historical data found for {display_symbol} ({fetch_period}/{iv}).")
+            return self._create_empty_result(display_symbol, fetch_period, strategy_name)
 
         # Standardize columns
         df = df.copy()
         req_cols = ["Open", "High", "Low", "Close", "Volume"]
         for col in req_cols:
             if col not in df.columns:
-                print(f"[Backtester] Missing required OHLCV column '{col}' in data for {symbol}.")
-                return self._create_empty_result(symbol, period, strategy_name)
+                print(f"[Backtester] Missing required OHLCV column '{col}' in data for {display_symbol}.")
+                return self._create_empty_result(display_symbol, fetch_period, strategy_name)
 
         # 2 & 3. Simulate trades across candles
         trades, equity_curve = self._simulate_trades(
-            df=df, symbol=symbol, min_score=min_confluence_score
+            df=df,
+            symbol=display_symbol,
+            min_score=min_confluence_score,
+            interval=iv,
+            df_higher_tf=df_higher_tf,
+            resolved_symbol=fetch_symbol,
         )
 
         # 4 & 5. Calculate all statistics and return BacktestResult
@@ -212,8 +244,8 @@ class Backtester:
             trades=trades,
             equity_curve=equity_curve,
             df=df,
-            symbol=symbol,
-            period=period,
+            symbol=display_symbol,
+            period=fetch_period,
             strategy_name=strategy_name,
         )
 
@@ -240,13 +272,32 @@ class Backtester:
                 results[sym] = self._create_empty_result(sym, period, "Confluence Strategy")
         return results
 
+    @staticmethod
+    def _grade_from_score(score: int) -> str:
+        if score >= 12:
+            return "A+"
+        if score >= 10:
+            return "A"
+        if score >= 7:
+            return "B"
+        if score >= 5:
+            return "C"
+        return "C"
+
     def _simulate_trades(
-        self, df: pd.DataFrame, symbol: str, min_score: int = 7
+        self,
+        df: pd.DataFrame,
+        symbol: str,
+        min_score: int = 7,
+        interval: str = "1d",
+        df_higher_tf: Optional[pd.DataFrame] = None,
+        resolved_symbol: Optional[str] = None,
     ) -> tuple:
         """
-        Core simulation loop. Walk through data candle by candle.
-        Ensures strict causality with no lookahead bias: indicators and confluence
-        evaluations at candle i use strictly past and current candle data (df.iloc[:i+1]).
+        Core simulation loop. Walks through data candle by candle without lookahead bias.
+        Precomputes causal indicators once and slices up to bar i so backtests execute quickly
+        while running the real AutoTrader ConfluenceEngine, Target-1 partial profit-locking,
+        breakeven SL protection, ATR trailing stop, and 2-bar Reversal Guardian.
         Returns (trades_list, equity_curve_df).
         """
         global TechnicalIndicators
@@ -257,35 +308,118 @@ class Backtester:
             except ImportError:
                 pass
 
-        # Prepare DataFrame with indicators.
-        # Technical indicators (EMA, SMA, RSI, MACD, BB, ATR, Supertrend) are strictly causal filters.
-        # Pre-calculating them once on the series avoids O(N^2) indicator overhead while maintaining
-        # zero lookahead bias at each slice i.
-        if TechnicalIndicators is not None:
+        eff_symbol = resolved_symbol or self._resolve_symbol(symbol)
+        is_derivative = eff_symbol in self._LEVERAGED_UNDERLYINGS
+        is_intraday = interval in ("1m", "5m", "15m", "30m", "1h")
+
+        def _prep(frame: pd.DataFrame) -> pd.DataFrame:
+            if TechnicalIndicators is not None:
+                try:
+                    out = TechnicalIndicators.add_all_indicators(frame.copy())
+                except Exception as e:
+                    print(f"[Backtester] add_all_indicators encountered error: {e}. Falling back.")
+                    out = self._fallback_indicators(frame.copy())
+            else:
+                out = self._fallback_indicators(frame.copy())
+            if "ATR" not in out.columns and "ATR_14" in out.columns:
+                out["ATR"] = out["ATR_14"]
+            if "ATR" in out.columns and "ATR_Percentile" not in out.columns:
+                atr_s = out["ATR"].ffill().fillna(0.0)
+                out["ATR_Percentile"] = atr_s.rolling(window=50, min_periods=10).rank(pct=True).fillna(0.5) * 100.0
+            return out
+
+        df_calc = _prep(df)
+        df_htf_calc: Optional[pd.DataFrame] = None
+        htf_dates = None
+        if df_higher_tf is not None and not df_higher_tf.empty and len(df_higher_tf) >= 10:
+            df_htf_calc = _prep(df_higher_tf)
             try:
-                df_calc = TechnicalIndicators.add_all_indicators(df.copy())
-            except Exception as e:
-                print(f"[Backtester] add_all_indicators encountered error: {e}. Falling back.")
-                df_calc = self._fallback_indicators(df.copy())
-        else:
-            df_calc = self._fallback_indicators(df.copy())
+                idx_htf = pd.to_datetime(df_htf_calc.index)
+                if getattr(idx_htf, "tz", None) is not None:
+                    idx_htf = idx_htf.tz_localize(None)
+                df_htf_calc = df_htf_calc.copy()
+                df_htf_calc.index = idx_htf
+                htf_dates = idx_htf.normalize()
+            except Exception:
+                df_htf_calc = None
 
         n_candles = len(df_calc)
-        # Determine warmup period: 200 candles standard, or 50% of available bars if dataset is smaller
-        if n_candles >= 210:
-            warmup = 200
+        if n_candles >= 220:
+            warmup = min(90, n_candles // 3)
         elif n_candles >= 60:
-            warmup = min(50, n_candles // 2)
+            warmup = min(40, n_candles // 3)
         else:
-            warmup = max(10, n_candles // 3)
+            warmup = max(10, n_candles // 4)
 
-        capital = float(self.initial_capital)
         cash = float(self.initial_capital)
         trades: List[BacktestTrade] = []
         equity_records: List[dict] = []
         open_position: Optional[dict] = None
+        reversal_streak = 0
+        sl_cooldown: Dict[str, int] = {}
+        cooldown_bars = 2 if interval == "5m" else 1
+        is_mcx = eff_symbol in {"GC=F", "SI=F", "CL=F", "NG=F"}
 
         engine = self._get_confluence_engine()
+
+        def _record_exit(pos: dict, exit_qty: int, exit_px: float, reason: str, cur_i: int, cur_date_str: str, cur_date_dt: pd.Timestamp) -> None:
+            nonlocal cash
+            direction = pos["direction"]
+            entry_p = pos["entry_price"]
+            total_pos_qty = pos["quantity"]
+            ratio = exit_qty / total_pos_qty if total_pos_qty > 0 else 1.0
+
+            part_margin = pos["margin_used"] * ratio
+            part_cost = pos["cost_basis"] * ratio
+            part_entry_comm = pos["entry_comm"] * ratio
+            exit_comm = exit_qty * exit_px * self.commission
+
+            if direction == "LONG":
+                gross_pnl = (exit_px - entry_p) * exit_qty
+            else:
+                gross_pnl = (entry_p - exit_px) * exit_qty
+
+            net_pnl = gross_pnl - (part_entry_comm + exit_comm)
+            cash += part_margin + gross_pnl - exit_comm
+
+            pnl_pct = (net_pnl / part_cost) * 100.0 if part_cost > 0 else 0.0
+            dollar_risk = exit_qty * pos["initial_risk"] if pos["initial_risk"] > 0 else part_cost * 0.02
+            r_mult = net_pnl / dollar_risk if dollar_risk > 0 else 0.0
+
+            try:
+                entry_dt = pd.to_datetime(pos["entry_date"])
+                delta_days = (cur_date_dt.tz_localize(None) if getattr(cur_date_dt, "tzinfo", None) else cur_date_dt) - (
+                    entry_dt.tz_localize(None) if getattr(entry_dt, "tzinfo", None) else entry_dt
+                )
+                holding_days = max(0 if is_intraday else 1, int(round(delta_days.total_seconds() / 86400.0)))
+                if not is_intraday:
+                    holding_days = max(1, delta_days.days)
+            except Exception:
+                holding_days = max(0 if is_intraday else 1, cur_i - pos["entry_index"])
+
+            trades.append(
+                BacktestTrade(
+                    symbol=symbol,
+                    direction=direction,
+                    entry_date=pos["entry_date"],
+                    entry_price=round(entry_p, 2),
+                    exit_date=cur_date_str,
+                    exit_price=round(exit_px, 2),
+                    quantity=int(exit_qty),
+                    pnl=round(net_pnl, 2),
+                    pnl_pct=round(pnl_pct, 2),
+                    r_multiple=round(r_mult, 2),
+                    holding_days=int(holding_days),
+                    exit_reason=reason,
+                    confluence_score=int(pos["confluence_score"]),
+                    grade=str(pos["grade"]),
+                )
+            )
+
+            pos["quantity"] -= exit_qty
+            pos["margin_used"] -= part_margin
+            pos["cost_basis"] -= part_cost
+            pos["entry_comm"] -= part_entry_comm
 
         # Iterate candle by candle
         for i in range(warmup, n_candles):
@@ -297,10 +431,10 @@ class Backtester:
 
             raw_date = df_calc.index[i]
             if isinstance(raw_date, (datetime, pd.Timestamp)):
-                date_str = raw_date.strftime("%Y-%m-%d")
+                date_str = raw_date.strftime("%Y-%m-%d %H:%M") if is_intraday else raw_date.strftime("%Y-%m-%d")
                 date_dt = pd.to_datetime(raw_date)
             else:
-                date_str = str(raw_date)[:10]
+                date_str = str(raw_date)[: (16 if is_intraday else 10)]
                 date_dt = pd.to_datetime(date_str, errors="coerce")
                 if pd.isna(date_dt):
                     date_dt = pd.to_datetime(datetime.now())
@@ -309,8 +443,51 @@ class Backtester:
             if np.isnan(atr_val) or atr_val <= 0:
                 atr_val = close_p * 0.02
 
+            # Causal higher-timeframe slice (no lookahead)
+            htf_slice = None
+            if df_htf_calc is not None and htf_dates is not None:
+                bar_day = (date_dt.tz_localize(None) if getattr(date_dt, "tzinfo", None) else date_dt).normalize()
+                htf_mask = htf_dates <= bar_day
+                if htf_mask.any():
+                    htf_slice = df_htf_calc.loc[htf_mask].tail(120)
+
+            # Causal primary slice & Confluence decision (computed once per bar)
+            df_slice = df_calc.iloc[max(0, i - 100) : i + 1]
+            signal_dir = "NONE"
+            score = 0
+            grade_str = "C"
+            sl_price = 0.0
+            tp1_price = 0.0
+            tp2_price = 0.0
+            decision = None
+
+            if engine is not None:
+                try:
+                    decision = engine.analyze(
+                        df=df_slice,
+                        df_higher_tf=htf_slice,
+                        symbol=eff_symbol,
+                        current_price=close_p,
+                        precomputed=True,
+                    )
+                    score = int(getattr(decision, "confluence_score", 0))
+                    signal_dir = str(getattr(decision, "direction", "NONE"))
+                    sl_price = float(getattr(decision, "stop_loss", 0.0))
+                    tp1_price = float(getattr(decision, "target_1", 0.0))
+                    tp2_price = float(getattr(decision, "target_2", 0.0))
+                    grade_str = self._grade_from_score(score)
+                except Exception:
+                    decision = None
+                    signal_dir, score, grade_str, sl_price, tp1_price, tp2_price = (
+                        self._evaluate_local_confluence(df_slice, close_p, atr_val)
+                    )
+            else:
+                signal_dir, score, grade_str, sl_price, tp1_price, tp2_price = (
+                    self._evaluate_local_confluence(df_slice, close_p, atr_val)
+                )
+
             # ----------------------------------------------------
-            # Step A: Manage Existing Open Position
+            # Step A: Manage Existing Open Position (Intra-bar SL/Targets/Profit-Locking + Reversal)
             # ----------------------------------------------------
             if open_position is not None:
                 direction = open_position["direction"]
@@ -319,151 +496,134 @@ class Backtester:
                 t1 = open_position["target_1"]
                 t2 = open_position["target_2"]
                 qty = open_position["quantity"]
-                initial_r = open_position["initial_risk"]
 
-                exit_triggered = False
-                exit_price = 0.0
-                exit_reason = ""
+                fully_exited = False
 
                 if direction == "LONG":
-                    # Check Stop Loss first (worst case on candle low)
+                    # 1. Check Stop Loss first (worst-case order within candle)
                     if low_p <= sl:
-                        exit_triggered = True
-                        # If open gapped below stop loss, fill at open, else fill at stop loss
-                        exit_price = min(open_p, sl)
-                        exit_reason = "STOP_LOSS"
-                    # Check Target 2 (full profit target)
-                    elif t2 > 0 and high_p >= t2:
-                        exit_triggered = True
-                        exit_price = max(open_p, t2)
-                        exit_reason = "TARGET_2"
-                    # Check Target 1 for breakeven adjustment
-                    elif t1 > 0 and high_p >= t1:
-                        # Move stop loss to breakeven (entry price) to secure capital
-                        if open_position["stop_loss"] < entry_p:
-                            open_position["stop_loss"] = entry_p
+                        exit_px = min(open_p, sl)
+                        if open_position.get("trailing_active"):
+                            reason = "TRAILING_STOP"
+                        elif open_position.get("be_locked"):
+                            reason = "BREAKEVEN_LOCK"
+                        else:
+                            reason = "STOP_LOSS"
+                            sl_cooldown[direction] = i + cooldown_bars
+                        _record_exit(open_position, qty, exit_px, reason, i, date_str, date_dt)
+                        open_position = None
+                        reversal_streak = 0
+                        fully_exited = True
+                    else:
+                        # 2. Target 1 partial profit-locking (33% on qty >= 3, 50% on qty == 2) + Breakeven SL Lock
+                        if t1 > 0 and high_p >= t1 and not open_position.get("partial_taken"):
+                            open_position["partial_taken"] = True
+                            open_position["be_locked"] = True
+                            be_sl = round(entry_p * 1.002, 2)
+                            if open_position["stop_loss"] < be_sl:
+                                open_position["stop_loss"] = be_sl
+                            if qty >= 2:
+                                close_part = max(1, qty // 3) if qty >= 3 else 1
+                                t1_fill = max(open_p, t1)
+                                _record_exit(open_position, close_part, t1_fill, "TARGET_1_PARTIAL", i, date_str, date_dt)
+                                qty = open_position["quantity"]
 
-                    # Active trailing stop adjustment if enabled and profitable
-                    if not exit_triggered:
-                        trail_stop = high_p - (2.0 * atr_val)
-                        if trail_stop > open_position["stop_loss"] and trail_stop > entry_p:
-                            open_position["stop_loss"] = trail_stop
+                        # 3. Target 2 full profit target
+                        if qty > 0 and t2 > 0 and high_p >= t2:
+                            t2_fill = max(open_p, t2)
+                            _record_exit(open_position, qty, t2_fill, "TARGET_2", i, date_str, date_dt)
+                            open_position = None
+                            reversal_streak = 0
+                            fully_exited = True
+                        elif open_position is not None:
+                            # 4. Trail SL with 2.0*ATR ONLY after Target 1 or >= 1.5R in profit so winners run
+                            be_floor = round(entry_p * 1.002, 2)
+                            if open_position.get("be_locked") or (high_p - entry_p) >= (1.5 * open_position["initial_risk"]):
+                                if not open_position.get("be_locked") and open_position["stop_loss"] < be_floor:
+                                    open_position["stop_loss"] = be_floor
+                                    open_position["be_locked"] = True
+                                trail_stop = round(high_p - (2.0 * atr_val), 2)
+                                if trail_stop > open_position["stop_loss"] and trail_stop > be_floor:
+                                    open_position["stop_loss"] = trail_stop
+                                    open_position["trailing_active"] = True
 
                 elif direction == "SHORT":
-                    # Check Stop Loss
                     if high_p >= sl:
-                        exit_triggered = True
-                        exit_price = max(open_p, sl)
-                        exit_reason = "STOP_LOSS"
-                    # Check Target 2
-                    elif t2 > 0 and low_p <= t2:
-                        exit_triggered = True
-                        exit_price = min(open_p, t2)
-                        exit_reason = "TARGET_2"
-                    # Check Target 1
-                    elif t1 > 0 and low_p <= t1:
-                        if open_position["stop_loss"] > entry_p:
-                            open_position["stop_loss"] = entry_p
-
-                    # Active trailing stop adjustment
-                    if not exit_triggered:
-                        trail_stop = low_p + (2.0 * atr_val)
-                        if trail_stop < open_position["stop_loss"] and trail_stop < entry_p:
-                            open_position["stop_loss"] = trail_stop
-
-                # Process Exit
-                if exit_triggered:
-                    if direction == "LONG":
-                        gross_pnl = (exit_price - entry_p) * qty
-                        exit_comm = qty * exit_price * self.commission
-                        net_pnl = gross_pnl - (open_position["entry_comm"] + exit_comm)
-                        cash += (qty * exit_price) - exit_comm
+                        exit_px = max(open_p, sl)
+                        if open_position.get("trailing_active"):
+                            reason = "TRAILING_STOP"
+                        elif open_position.get("be_locked"):
+                            reason = "BREAKEVEN_LOCK"
+                        else:
+                            reason = "STOP_LOSS"
+                            sl_cooldown[direction] = i + cooldown_bars
+                        _record_exit(open_position, qty, exit_px, reason, i, date_str, date_dt)
+                        open_position = None
+                        reversal_streak = 0
+                        fully_exited = True
                     else:
-                        gross_pnl = (entry_p - exit_price) * qty
-                        exit_comm = qty * exit_price * self.commission
-                        net_pnl = gross_pnl - (open_position["entry_comm"] + exit_comm)
-                        cash += open_position["cost_basis"] + net_pnl
+                        if t1 > 0 and low_p <= t1 and not open_position.get("partial_taken"):
+                            open_position["partial_taken"] = True
+                            open_position["be_locked"] = True
+                            be_sl = round(entry_p * 0.998, 2)
+                            if open_position["stop_loss"] > be_sl:
+                                open_position["stop_loss"] = be_sl
+                            if qty >= 2:
+                                close_part = max(1, qty // 3) if qty >= 3 else 1
+                                t1_fill = min(open_p, t1)
+                                _record_exit(open_position, close_part, t1_fill, "TARGET_1_PARTIAL", i, date_str, date_dt)
+                                qty = open_position["quantity"]
 
-                    cost_basis = open_position["cost_basis"]
-                    pnl_pct = (net_pnl / cost_basis) * 100 if cost_basis > 0 else 0.0
-                    dollar_risk = qty * initial_r if initial_r > 0 else cost_basis * 0.02
-                    r_mult = net_pnl / dollar_risk if dollar_risk > 0 else 0.0
+                        if qty > 0 and t2 > 0 and low_p <= t2:
+                            t2_fill = min(open_p, t2)
+                            _record_exit(open_position, qty, t2_fill, "TARGET_2", i, date_str, date_dt)
+                            open_position = None
+                            reversal_streak = 0
+                            fully_exited = True
+                        elif open_position is not None:
+                            be_floor = round(entry_p * 0.998, 2)
+                            if open_position.get("be_locked") or (entry_p - low_p) >= (1.5 * open_position["initial_risk"]):
+                                if not open_position.get("be_locked") and open_position["stop_loss"] > be_floor:
+                                    open_position["stop_loss"] = be_floor
+                                    open_position["be_locked"] = True
+                                trail_stop = round(low_p + (2.0 * atr_val), 2)
+                                if trail_stop < open_position["stop_loss"] and trail_stop < be_floor:
+                                    open_position["stop_loss"] = trail_stop
+                                    open_position["trailing_active"] = True
 
-                    # Calculate holding days
-                    try:
-                        entry_dt = pd.to_datetime(open_position["entry_date"])
-                        holding_days = max(1, (date_dt - entry_dt).days)
-                    except Exception:
-                        holding_days = max(1, i - open_position["entry_index"])
-
-                    trade_obj = BacktestTrade(
-                        symbol=symbol,
-                        direction=direction,
-                        entry_date=open_position["entry_date"],
-                        entry_price=round(entry_p, 2),
-                        exit_date=date_str,
-                        exit_price=round(exit_price, 2),
-                        quantity=qty,
-                        pnl=round(net_pnl, 2),
-                        pnl_pct=round(pnl_pct, 2),
-                        r_multiple=round(r_mult, 2),
-                        holding_days=int(holding_days),
-                        exit_reason=exit_reason,
-                        confluence_score=int(open_position["confluence_score"]),
-                        grade=str(open_position["grade"]),
-                    )
-                    trades.append(trade_obj)
-                    open_position = None
+                # 5. Reversal Guardian check at bar close (2 consecutive bars opposite >= 9/15)
+                if not fully_exited and open_position is not None:
+                    opp_dir = "SHORT" if direction == "LONG" else "LONG"
+                    if signal_dir == opp_dir and score >= 9:
+                        reversal_streak += 1
+                    else:
+                        reversal_streak = 0
+                    if reversal_streak >= 2:
+                        _record_exit(open_position, open_position["quantity"], close_p, "REVERSAL_EXIT", i, date_str, date_dt)
+                        open_position = None
+                        reversal_streak = 0
 
             # ----------------------------------------------------
             # Step B: Look for New Trade Entry (if no open position)
             # ----------------------------------------------------
-            if open_position is None:
-                # Strictly isolate data up to candle i (no lookahead bias)
-                df_slice = df_calc.iloc[: i + 1]
-
-                signal_dir = "NONE"
-                score = 0
-                grade_str = "C"
-                sl_price = 0.0
-                tp1_price = 0.0
-                tp2_price = 0.0
-
-                # 1. Try ConfluenceEngine
-                if engine is not None:
-                    try:
-                        decision = engine.analyze(
-                            df=df_slice, symbol=symbol, current_price=close_p
-                        )
-                        score = getattr(decision, "confluence_score", 0)
-                        signal_dir = getattr(decision, "direction", "NONE")
-                        grade_val = getattr(decision, "grade", "C")
-                        grade_str = (
-                            grade_val.value
-                            if hasattr(grade_val, "value")
-                            else str(grade_val)
-                        )
-                        sl_price = float(getattr(decision, "stop_loss", 0.0))
-                        tp1_price = float(getattr(decision, "target_1", 0.0))
-                        tp2_price = float(getattr(decision, "target_2", 0.0))
-                    except Exception as ce_err:
-                        # Fallback to local rule evaluation if engine call fails
-                        signal_dir, score, grade_str, sl_price, tp1_price, tp2_price = (
-                            self._evaluate_local_confluence(df_slice, close_p, atr_val)
-                        )
-                else:
-                    signal_dir, score, grade_str, sl_price, tp1_price, tp2_price = (
-                        self._evaluate_local_confluence(df_slice, close_p, atr_val)
+            not_cooling = (i >= sl_cooldown.get(signal_dir, -1)) or (score >= 10)
+            if open_position is None and not_cooling:
+                passes_quality = True
+                if decision is not None and ConfluenceEngine is not None and hasattr(ConfluenceEngine, "passes_quality_filters"):
+                    bar_h = int(date_dt.hour) if is_intraday and hasattr(date_dt, "hour") else None
+                    bar_m = int(date_dt.minute) if is_intraday and hasattr(date_dt, "minute") else 0
+                    passes_quality, _ = ConfluenceEngine.passes_quality_filters(
+                        decision=decision,
+                        is_intraday=is_intraday,
+                        effective_score=score,
+                        bar_hour_ist=bar_h,
+                        bar_minute_ist=bar_m,
+                        is_mcx=is_mcx,
                     )
-
-                # Validate entry condition against threshold
-                is_valid_grade = grade_str in ["A+", "A", "B"]
-                if score >= min_score and signal_dir in ["LONG", "SHORT"] and is_valid_grade:
-                    # Risk management: 2% capital risk per trade
-                    risk_pct = 0.02 if grade_str in ["A+", "A"] else 0.01
+                if passes_quality and score >= min_score and signal_dir in ("LONG", "SHORT"):
+                    risk_pct = 0.03 if grade_str in ("A+", "A") else 0.02
                     risk_amount = cash * risk_pct
 
-                    # Risk per share
                     if sl_price <= 0 or sl_price == close_p:
                         if signal_dir == "LONG":
                             sl_price = close_p - (2.0 * atr_val)
@@ -478,22 +638,24 @@ class Backtester:
                     if per_share_risk <= 0 or np.isnan(per_share_risk):
                         per_share_risk = close_p * 0.02
 
-                    shares_from_risk = int(risk_amount / per_share_risk)
+                    shares_from_risk = max(1, int(risk_amount / per_share_risk)) if per_share_risk > 0 else 1
 
-                    # Maximum 20% capital allocation per position & cash availability check
-                    max_capital_for_pos = cash * 0.25
-                    shares_from_cash = int(
-                        max_capital_for_pos / (close_p * (1.0 + self.commission))
-                    )
+                    # Up to 90% capital allocation in single-symbol backtest; 5x F&O/MCX margin when needed
+                    leverage = 5.0 if (is_derivative and close_p > cash * 0.45) else 1.0
+                    buying_power = cash * 0.90 * leverage
+                    shares_from_cash = int(buying_power / (close_p * (1.0 + self.commission)))
                     qty = min(shares_from_risk, shares_from_cash)
+                    if qty < 1 and shares_from_cash >= 1:
+                        qty = 1
 
-                    # Ensure we have enough total cash to buy at least 1 share
                     cost_basis = qty * close_p
+                    margin_used = cost_basis / leverage
                     entry_comm = cost_basis * self.commission
-                    total_entry_cost = cost_basis + entry_comm
+                    total_entry_outlay = margin_used + entry_comm
 
-                    if qty > 0 and cash >= total_entry_cost:
-                        cash -= total_entry_cost
+                    if qty > 0 and cash >= total_entry_outlay:
+                        cash -= total_entry_outlay
+                        reversal_streak = 0
                         open_position = {
                             "symbol": symbol,
                             "direction": signal_dir,
@@ -501,6 +663,8 @@ class Backtester:
                             "entry_price": close_p,
                             "quantity": qty,
                             "cost_basis": cost_basis,
+                            "margin_used": margin_used,
+                            "leverage": leverage,
                             "entry_comm": entry_comm,
                             "stop_loss": sl_price,
                             "initial_stop_loss": sl_price,
@@ -510,21 +674,25 @@ class Backtester:
                             "grade": grade_str,
                             "entry_index": i,
                             "initial_risk": per_share_risk,
+                            "partial_taken": False,
+                            "be_locked": False,
+                            "trailing_active": False,
                         }
 
             # ----------------------------------------------------
-            # Step C: Record Daily Portfolio Equity
+            # Step C: Record Mark-to-Market Portfolio Equity
             # ----------------------------------------------------
             if open_position is not None:
                 pos_dir = open_position["direction"]
                 pos_qty = open_position["quantity"]
-                pos_cost = open_position["cost_basis"]
                 pos_entry = open_position["entry_price"]
+                pos_margin = open_position["margin_used"]
 
                 if pos_dir == "LONG":
-                    holdings_val = pos_qty * close_p
+                    unrealized_pnl = (close_p - pos_entry) * pos_qty
                 else:
-                    holdings_val = pos_cost + (pos_entry - close_p) * pos_qty
+                    unrealized_pnl = (pos_entry - close_p) * pos_qty
+                holdings_val = pos_margin + unrealized_pnl
             else:
                 holdings_val = 0.0
 
@@ -548,58 +716,16 @@ class Backtester:
             last_close = float(last_row["Close"])
             raw_last_date = df_calc.index[-1]
             if isinstance(raw_last_date, (datetime, pd.Timestamp)):
-                last_date_str = raw_last_date.strftime("%Y-%m-%d")
+                last_date_str = raw_last_date.strftime("%Y-%m-%d %H:%M") if is_intraday else raw_last_date.strftime("%Y-%m-%d")
                 last_date_dt = pd.to_datetime(raw_last_date)
             else:
-                last_date_str = str(raw_last_date)[:10]
+                last_date_str = str(raw_last_date)[: (16 if is_intraday else 10)]
                 last_date_dt = pd.to_datetime(last_date_str, errors="coerce")
 
-            pos_dir = open_position["direction"]
-            qty = open_position["quantity"]
-            entry_p = open_position["entry_price"]
-            cost_basis = open_position["cost_basis"]
-            initial_r = open_position["initial_risk"]
+            _record_exit(open_position, open_position["quantity"], last_close, "END_OF_DATA", n_candles - 1, last_date_str, last_date_dt)
+            open_position = None
 
-            if pos_dir == "LONG":
-                gross_pnl = (last_close - entry_p) * qty
-                exit_comm = qty * last_close * self.commission
-                net_pnl = gross_pnl - (open_position["entry_comm"] + exit_comm)
-                cash += (qty * last_close) - exit_comm
-            else:
-                gross_pnl = (entry_p - last_close) * qty
-                exit_comm = qty * last_close * self.commission
-                net_pnl = gross_pnl - (open_position["entry_comm"] + exit_comm)
-                cash += cost_basis + net_pnl
-
-            pnl_pct = (net_pnl / cost_basis) * 100 if cost_basis > 0 else 0.0
-            dollar_risk = qty * initial_r if initial_r > 0 else cost_basis * 0.02
-            r_mult = net_pnl / dollar_risk if dollar_risk > 0 else 0.0
-
-            try:
-                entry_dt = pd.to_datetime(open_position["entry_date"])
-                holding_days = max(1, (last_date_dt - entry_dt).days)
-            except Exception:
-                holding_days = max(1, (n_candles - 1) - open_position["entry_index"])
-
-            trade_obj = BacktestTrade(
-                symbol=symbol,
-                direction=pos_dir,
-                entry_date=open_position["entry_date"],
-                entry_price=round(entry_p, 2),
-                exit_date=last_date_str,
-                exit_price=round(last_close, 2),
-                quantity=qty,
-                pnl=round(net_pnl, 2),
-                pnl_pct=round(pnl_pct, 2),
-                r_multiple=round(r_mult, 2),
-                holding_days=int(holding_days),
-                exit_reason="END_OF_DATA",
-                confluence_score=int(open_position["confluence_score"]),
-                grade=str(open_position["grade"]),
-            )
-            trades.append(trade_obj)
-
-            # Update final equity record
+            # Update final equity record cleanly
             if equity_records:
                 equity_records[-1]["Equity"] = round(cash, 2)
                 equity_records[-1]["Cash"] = round(cash, 2)
@@ -838,10 +964,18 @@ class Backtester:
                 cagr = ((final_cap / initial_cap) ** (1.0 / years) - 1.0) * 100
                 annualized_return = round(cagr, 2)
 
-        # Buy & Hold return for comparison
+        # Buy & Hold return over exact simulation window (aligned with equity_curve chart)
         buy_hold_return = 0.0
         buy_hold_return_pct = 0.0
-        if not df.empty and "Close" in df.columns and len(df) > 1:
+        if not equity_curve.empty and "Close" in equity_curve.columns and len(equity_curve) > 1:
+            first_close = float(equity_curve["Close"].iloc[0])
+            last_close = float(equity_curve["Close"].iloc[-1])
+            if first_close > 0:
+                buy_hold_return_pct = round(
+                    ((last_close - first_close) / first_close) * 100, 2
+                )
+                buy_hold_return = round(initial_cap * (buy_hold_return_pct / 100), 2)
+        elif not df.empty and "Close" in df.columns and len(df) > 1:
             first_close = float(df["Close"].iloc[0])
             last_close = float(df["Close"].iloc[-1])
             if first_close > 0:
@@ -852,10 +986,24 @@ class Backtester:
 
         alpha = round(total_return_pct - buy_hold_return_pct, 2)
 
-        # Risk metrics
-        returns_series = equity_curve["Returns"] if "Returns" in equity_curve.columns else pd.Series(dtype=float)
-        sharpe_ratio = self._calculate_sharpe(returns_series)
-        sortino_ratio = self._calculate_sortino(returns_series)
+        # Daily portfolio returns for accurate Sharpe & Sortino regardless of candle interval
+        daily_returns = pd.Series(dtype=float)
+        if not equity_curve.empty and "Date" in equity_curve.columns and "Equity" in equity_curve.columns:
+            try:
+                tmp = equity_curve[["Date", "Equity"]].copy()
+                tmp["Date"] = pd.to_datetime(tmp["Date"])
+                if getattr(tmp["Date"].dt, "tz", None) is not None:
+                    tmp["Date"] = tmp["Date"].dt.tz_localize(None)
+                daily_eq = tmp.set_index("Date")["Equity"].resample("1D").last().dropna()
+                if len(daily_eq) >= 2:
+                    daily_returns = daily_eq.pct_change().dropna()
+            except Exception:
+                daily_returns = pd.Series(dtype=float)
+        if daily_returns.empty and "Returns" in equity_curve.columns:
+            daily_returns = equity_curve["Returns"].dropna()
+
+        sharpe_ratio = self._calculate_sharpe(daily_returns, risk_free_rate=0.0)
+        sortino_ratio = self._calculate_sortino(daily_returns, risk_free_rate=0.0)
 
         equity_series = equity_curve["Equity"] if "Equity" in equity_curve.columns else pd.Series(dtype=float)
         max_drawdown, max_dd_duration = self._calculate_max_drawdown(equity_series)
@@ -964,7 +1112,7 @@ class Backtester:
         )
 
     def _calculate_sharpe(
-        self, returns: pd.Series, risk_free_rate: float = 0.06
+        self, returns: pd.Series, risk_free_rate: float = 0.0
     ) -> float:
         """Annualized Sharpe ratio. risk_free_rate = 6% (India) or 5% (US)."""
         if returns is None or len(returns.dropna()) < 2:
@@ -982,7 +1130,7 @@ class Backtester:
         return round(float(sharpe), 2)
 
     def _calculate_sortino(
-        self, returns: pd.Series, risk_free_rate: float = 0.06
+        self, returns: pd.Series, risk_free_rate: float = 0.0
     ) -> float:
         """Sortino ratio (only penalizes downside volatility)."""
         if returns is None or len(returns.dropna()) < 2:

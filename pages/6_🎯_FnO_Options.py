@@ -14,6 +14,7 @@ import pandas as pd
 
 from ui.styles import CUSTOM_CSS, signal_badge, grade_badge, format_currency
 from core.fno_engine import FnOEngine, ALL_FNO_SPECS
+from core.index_breadth_engine import IndexBreadthEngine
 from core.data_fetcher import DataFetcher
 from core.indicators import TechnicalIndicators
 from core.regime_detector import RegimeDetector
@@ -87,7 +88,12 @@ st.markdown("---")
 # ════════════════════════════════════════════════════════
 # TABS: OPTION CHAIN | OI CHART | AI TRADE & EXECUTION
 # ════════════════════════════════════════════════════════
-tab_chain, tab_oi, tab_trade = st.tabs(["📊 Live Option Chain", "📈 OI & Max Pain Chart", "🤖 AI F&O Trade & Paper Execution"])
+tab_chain, tab_oi, tab_breadth, tab_trade = st.tabs([
+    "📊 Live Option Chain",
+    "📈 OI & Max Pain Chart",
+    "🔥 Constituent Heatmap & Breadth",
+    "🤖 AI F&O Trade & Paper Execution",
+])
 
 with tab_chain:
     st.markdown(f"#### {selected_index} Option Chain (Calls on Left | Strikes Center | Puts on Right)")
@@ -266,3 +272,83 @@ with tab_trade:
                 st.success(f"✅ FILLED: {m_side} {contract} x{m_qty} @ ₹{m_ltp:.2f} (SL: ₹{m_sl}, T1: ₹{m_t1})")
             else:
                 st.error(f"❌ Order rejected: {order.notes}")
+
+with tab_breadth:
+    if IndexBreadthEngine.is_supported(selected_index):
+        st.markdown(f"#### 🔥 {selected_index} Constituent Heatmap & Weighted Breadth")
+        b_col1, b_col2 = st.columns([1.2, 3])
+        with b_col1:
+            b_tf = st.selectbox("Analysis Timeframe", ["15m", "5m", "1d"], index=0, key="breadth_tf")
+        with b_col2:
+            st.caption("Tracks the heavyweight stocks that mathematically drive the index (`VWAP`, `EMA 8/21`, `RSI 14`, and `Day % Change`).")
+
+        if "breadth_engine" not in st.session_state:
+            st.session_state.breadth_engine = IndexBreadthEngine()
+
+        with st.spinner(f"Analyzing {selected_index} constituent stocks..."):
+            b_res = st.session_state.breadth_engine.analyze(selected_index, interval=b_tf, force_refresh=force_refresh)
+
+        if b_res and b_res.constituents:
+            k1, k2, k3, k4 = st.columns(4)
+            k1.metric("Weighted Breadth", f"{b_res.weighted_score:+.1f}%", b_res.breadth_signal)
+            k2.metric("Bullish Weight", f"{b_res.bullish_weight_pct:.1f}%")
+            k3.metric("Bearish Weight", f"{b_res.bearish_weight_pct:.1f}%")
+            k4.metric("Adv / Dec", f"{b_res.advancers} 🟢 / {b_res.decliners} 🔴")
+
+            st.markdown("<br>", unsafe_allow_html=True)
+
+            # Visual Heatmap Grid (4 tiles per row)
+            cols_per_row = 4
+            for i in range(0, len(b_res.constituents), cols_per_row):
+                row_items = b_res.constituents[i:i + cols_per_row]
+                cols = st.columns(cols_per_row)
+                for col, c in zip(cols, row_items):
+                    if c.change_pct >= 0.5:
+                        bg = "rgba(0, 212, 170, 0.22)"
+                        bd = "#00D4AA"
+                    elif c.change_pct > 0:
+                        bg = "rgba(0, 212, 170, 0.10)"
+                        bd = "rgba(0, 212, 170, 0.45)"
+                    elif c.change_pct <= -0.5:
+                        bg = "rgba(255, 107, 107, 0.22)"
+                        bd = "#FF6B6B"
+                    else:
+                        bg = "rgba(255, 107, 107, 0.10)"
+                        bd = "rgba(255, 107, 107, 0.45)"
+
+                    vwap_tag = "Above VWAP" if c.above_vwap else "Below VWAP"
+                    col.markdown(
+                        f"""
+                        <div style="background:{bg}; border:1px solid {bd}; border-radius:10px;
+                                    padding:12px; margin-bottom:10px; text-align:center;">
+                            <div style="font-weight:700; color:#F8FAFC; font-size:0.92rem;">{c.name}</div>
+                            <div style="color:#94A3B8; font-size:0.74rem;">Weight: {c.weight_pct:.1f}% · {vwap_tag}</div>
+                            <div style="font-size:1.15rem; font-weight:800; color:#FFFFFF; margin:4px 0;">
+                                ₹{c.price:,.2f} <span style="font-size:0.85rem;">({c.change_pct:+.2f}%)</span>
+                            </div>
+                            <div style="font-size:0.75rem; color:#CBD5E1;">RSI: {c.rsi} · Bias: <b>{c.bias}</b></div>
+                        </div>
+                        """,
+                        unsafe_allow_html=True,
+                    )
+
+            df_b = pd.DataFrame([
+                {
+                    "Stock": c.name,
+                    "Symbol": c.symbol,
+                    "Index Weight (%)": c.weight_pct,
+                    "LTP (₹)": c.price,
+                    "Day Chg (%)": c.change_pct,
+                    "VWAP": "✅ Above" if c.above_vwap else "❌ Below",
+                    "EMA 8/21": "🟢 Bullish" if c.ema_bullish else "🔴 Bearish",
+                    "RSI (14)": c.rsi,
+                    "Score": c.stock_score,
+                    "Bias": c.bias,
+                }
+                for c in b_res.constituents
+            ])
+            st.dataframe(df_b, use_container_width=True, hide_index=True)
+        else:
+            st.warning("Could not load constituent data right now.")
+    else:
+        st.info(f"Constituent Heatmap is available for **BANKNIFTY**, **NIFTY**, and **SENSEX** (selected: `{selected_index}`).")

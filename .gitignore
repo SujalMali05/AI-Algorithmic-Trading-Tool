@@ -8,13 +8,20 @@ venv/
 .venv/
 env/
 
-# Runtime cache, database & logs
+# Runtime cache, database, logs & broker secrets
 data/cache/
 *.db
 *.sqlite
 *.sqlite3
 data/autotrader_logs.json
 data/autotrader_config.json
+data/autotrader.lock
+data/angelone_credentials.json
+data/scrip_master.json
+data/backups/
+frontend/node_modules/
+logs/
+.env
 
 # OS / IDE files
 .DS_Store

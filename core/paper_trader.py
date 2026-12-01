@@ -8,6 +8,7 @@ import sqlite3
 import json
 import os
 import math
+import re
 from contextlib import contextmanager
 from datetime import datetime, date
 from dataclasses import dataclass, field, asdict
@@ -376,6 +377,16 @@ class PaperTrader:
 
         price = float(price)
 
+        # Enforce official NSE / BSE / MCX lot-size multiples for all F&O / Commodity orders
+        fno_lot = self._get_fno_lot_size_for(symbol, notes)
+        if fno_lot > 0 and (int(quantity) % fno_lot != 0):
+            return self._record_order(
+                symbol=symbol, side=side_norm, order_type=type_norm, quantity=quantity,
+                price=price, stop_price=stop_loss, filled_price=0.0,
+                status=OrderStatus.REJECTED.value, timestamp=now_str,
+                notes=f"Exchange rule rejection: {symbol} quantity ({quantity}) must be a multiple of 1 lot ({fno_lot})."
+            )
+
         # ── 2. BUY Orders ──────────────────────────────────────
         if side_norm == OrderSide.BUY.value:
             trade_cost = quantity * price
@@ -556,6 +567,12 @@ class PaperTrader:
             qty_to_close = int(quantity)
             is_full_close = False
 
+        fno_lot = self._get_fno_lot_size_for(symbol, row["notes"] or "")
+        if not is_full_close and fno_lot > 0 and (qty_to_close % fno_lot != 0) and "Align" not in str(reason or ""):
+            raise ValueError(
+                f"Exchange rule violation: {symbol} partial exit ({qty_to_close}) must be a multiple of 1 lot ({fno_lot})."
+            )
+
         # Financial Calculations
         entry_cost = qty_to_close * entry_price
         exit_value = qty_to_close * price
@@ -666,6 +683,40 @@ class PaperTrader:
     # PRICE UPDATES & AUTOMATIC EXITS
     # ════════════════════════════════════════════════════════
 
+    def _get_fno_lot_size_for(self, symbol: str, notes: str = "") -> int:
+        """Return official exchange lot size for an F&O/Commodity contract symbol, or 0 for Equity."""
+        parts = str(symbol or "").strip().upper().split()
+        if len(parts) != 3 or parts[2] not in ("CE", "PE"):
+            return 0
+        underlying = parts[0]
+        expiry_str = ""
+        m = re.search(r"Expiry[:\s]+([0-9]{1,2}-[A-Za-z]{3}-[0-9]{4})", str(notes or ""), re.IGNORECASE)
+        if m:
+            expiry_str = m.group(1).strip()
+        try:
+            from core.fno_engine import ALL_FNO_SPECS, get_exchange_lot_size
+
+            if underlying not in ALL_FNO_SPECS:
+                return 0
+            return int(get_exchange_lot_size(underlying, expiry_str or None))
+        except Exception:
+            return 0
+
+    def _get_fno_lot_size(self, pos: "Position") -> int:
+        """Return official exchange lot size for a Position, or 0 for Equity."""
+        return self._get_fno_lot_size_for(pos.symbol, pos.notes)
+
+    @staticmethod
+    def _round_tick(price: float, symbol: str = "") -> float:
+        parts = str(symbol or "").strip().upper().split()
+        tick = 0.05
+        if len(parts) == 3 and parts[2] in ("CE", "PE"):
+            if parts[0] in ("GOLD", "SILVER"):
+                tick = 0.50
+            elif parts[0] == "CRUDEOIL":
+                tick = 0.10
+        return round(max(tick, round(float(price) / tick) * tick), 2)
+
     def update_stop_loss(self, position_id: int, new_sl: float, note_suffix: str = "") -> None:
         """Update stop-loss for an open position (e.g., Breakeven Lock)."""
         with self._get_connection() as conn:
@@ -745,9 +796,9 @@ class PaperTrader:
                     t2_gain = (pos.target_2 - pos.entry_price) / pos.entry_price
                     cur_gain = (current_price - pos.entry_price) / pos.entry_price
                     if t2_gain <= 0.35 and cur_gain >= 0.22:
-                        mid_sl = round(pos.entry_price * 1.10, 2)
+                        mid_sl = self._round_tick(pos.entry_price * 1.10, pos.symbol)
                     elif t2_gain > 0.35 and cur_gain >= 0.55:
-                        mid_sl = round(pos.entry_price * 1.22, 2)
+                        mid_sl = self._round_tick(pos.entry_price * 1.22, pos.symbol)
                     else:
                         mid_sl = 0.0
                     if mid_sl > pos.stop_loss:
@@ -756,7 +807,7 @@ class PaperTrader:
 
                 # Runner Trailing Stop: once T1 & T2 are cleared, trail SL 15% below live peak
                 if pos.target_1 == 0 and pos.target_2 == 0 and pos.target_3 > 0 and current_price > 0:
-                    trail_sl = round(current_price * 0.85, 2)
+                    trail_sl = self._round_tick(current_price * 0.85, pos.symbol)
                     if trail_sl > pos.stop_loss:
                         self.update_stop_loss(pos.id, trail_sl)
                         pos.stop_loss = trail_sl
@@ -772,16 +823,39 @@ class PaperTrader:
 
                 # Check Target 2
                 if pos.target_2 > 0 and current_price >= pos.target_2:
-                    if pos.target_3 > 0 and pos.quantity > 1:
-                        # Partial close 50% of remaining position, lock SL at T1 level (~50% of T2 gain)
+                    fno_lot = self._get_fno_lot_size(pos)
+                    if fno_lot > 0:
+                        total_lots = pos.quantity // fno_lot
+                        if pos.target_3 > 0 and total_lots >= 2:
+                            book_lots = max(1, min(total_lots - 1, total_lots // 2))
+                            book_qty = book_lots * fno_lot
+                            res = self.close_position(
+                                position_id=pos.id, price=current_price, quantity=book_qty,
+                                reason=f"Target 2 Hit Partial ({book_lots} lot(s) @ T2: ₹{pos.target_2:,.2f})"
+                            )
+                            auto_closed.append(res)
+                            t1_floor = self._round_tick(pos.entry_price + (pos.target_2 - pos.entry_price) * 0.50, pos.symbol)
+                            new_runner_sl = max(pos.stop_loss, t1_floor, self._round_tick(current_price * 0.85, pos.symbol))
+                            self._trail_stop_and_clear_target(pos.id, new_sl=new_runner_sl, target_col="target_2")
+                            continue
+                        else:
+                            # Single lot (or no runner T3): close whole lot at T2
+                            res = self.close_position(
+                                position_id=pos.id, price=current_price, quantity=pos.quantity,
+                                reason=f"Target 2 Hit (T2: ₹{pos.target_2:,.2f})"
+                            )
+                            auto_closed.append(res)
+                            continue
+                    elif pos.target_3 > 0 and pos.quantity > 1:
+                        # Equity: Partial close 50% of remaining shares, lock SL at T1 level (~50% of T2 gain)
                         half_qty = max(1, pos.quantity // 2)
                         res = self.close_position(
                             position_id=pos.id, price=current_price, quantity=half_qty,
                             reason=f"Target 2 Hit Partial (T2: ₹{pos.target_2:,.2f})"
                         )
                         auto_closed.append(res)
-                        t1_floor = round(pos.entry_price + (pos.target_2 - pos.entry_price) * 0.50, 2)
-                        new_runner_sl = max(pos.stop_loss, t1_floor, round(current_price * 0.85, 2))
+                        t1_floor = self._round_tick(pos.entry_price + (pos.target_2 - pos.entry_price) * 0.50, pos.symbol)
+                        new_runner_sl = max(pos.stop_loss, t1_floor, self._round_tick(current_price * 0.85, pos.symbol))
                         self._trail_stop_and_clear_target(pos.id, new_sl=new_runner_sl, target_col="target_2")
                         continue
                     else:
@@ -794,15 +868,39 @@ class PaperTrader:
 
                 # Check Target 1
                 if pos.target_1 > 0 and current_price >= pos.target_1:
-                    if (pos.target_2 > 0 or pos.target_3 > 0) and pos.quantity > 1:
-                        # Partial close 33% of position and trail stop loss to Entry + 0.5% (covers brokerage)
+                    fno_lot = self._get_fno_lot_size(pos)
+                    if fno_lot > 0:
+                        total_lots = pos.quantity // fno_lot
+                        if (pos.target_2 > 0 or pos.target_3 > 0):
+                            be_plus = self._round_tick(pos.entry_price * 1.005, pos.symbol)
+                            if total_lots >= 2:
+                                # Book whole lots only (~33% of lots), keep >= 1 full lot running
+                                book_lots = max(1, min(total_lots - 1, int(round(total_lots * 0.33))))
+                                book_qty = book_lots * fno_lot
+                                res = self.close_position(
+                                    position_id=pos.id, price=current_price, quantity=book_qty,
+                                    reason=f"Target 1 Hit Partial ({book_lots} lot(s) @ T1: ₹{pos.target_1:,.2f})"
+                                )
+                                auto_closed.append(res)
+                            # Single lot (or after whole-lot booking): trail SL to BE + 0.5% and clear T1
+                            self._trail_stop_and_clear_target(pos.id, new_sl=max(pos.stop_loss, be_plus), target_col="target_1")
+                            continue
+                        else:
+                            res = self.close_position(
+                                position_id=pos.id, price=current_price, quantity=pos.quantity,
+                                reason=f"Target 1 Hit (T1: ₹{pos.target_1:,.2f})"
+                            )
+                            auto_closed.append(res)
+                            continue
+                    elif (pos.target_2 > 0 or pos.target_3 > 0) and pos.quantity > 1:
+                        # Equity: Partial close 33% of shares and trail stop loss to Entry + 0.5% (covers brokerage)
                         third_qty = max(1, int(round(pos.quantity * 0.33)))
                         res = self.close_position(
                             position_id=pos.id, price=current_price, quantity=third_qty,
                             reason=f"Target 1 Hit Partial (T1: ₹{pos.target_1:,.2f})"
                         )
                         auto_closed.append(res)
-                        be_plus = round(pos.entry_price * 1.005, 2)
+                        be_plus = self._round_tick(pos.entry_price * 1.005, pos.symbol)
                         self._trail_stop_and_clear_target(pos.id, new_sl=max(pos.stop_loss, be_plus), target_col="target_1")
                         continue
                     else:
@@ -823,14 +921,107 @@ class PaperTrader:
                     auto_closed.append(res)
                     continue
 
-                # Check Target 1 for Short
-                if pos.target_1 > 0 and current_price <= pos.target_1:
+                # Runner Trailing Stop for Short: once T1 & T2 are cleared, trail SL 15% above live trough
+                if pos.target_1 == 0 and pos.target_2 == 0 and pos.target_3 > 0 and current_price > 0:
+                    trail_sl = self._round_tick(current_price * 1.15, pos.symbol)
+                    if pos.stop_loss <= 0 or trail_sl < pos.stop_loss:
+                        self.update_stop_loss(pos.id, trail_sl)
+                        pos.stop_loss = trail_sl
+
+                # Check Target 3 for Short
+                if pos.target_3 > 0 and current_price <= pos.target_3:
                     res = self.close_position(
                         position_id=pos.id, price=current_price, quantity=pos.quantity,
-                        reason=f"Target 1 Hit (T1: ₹{pos.target_1:,.2f})"
+                        reason=f"Target 3 Hit (T3: ₹{pos.target_3:,.2f})"
                     )
                     auto_closed.append(res)
                     continue
+
+                # Check Target 2 for Short
+                if pos.target_2 > 0 and current_price <= pos.target_2:
+                    fno_lot = self._get_fno_lot_size(pos)
+                    if fno_lot > 0:
+                        total_lots = pos.quantity // fno_lot
+                        if pos.target_3 > 0 and total_lots >= 2:
+                            book_lots = max(1, min(total_lots - 1, total_lots // 2))
+                            book_qty = book_lots * fno_lot
+                            res = self.close_position(
+                                position_id=pos.id, price=current_price, quantity=book_qty,
+                                reason=f"Target 2 Hit Partial ({book_lots} lot(s) @ T2: ₹{pos.target_2:,.2f})"
+                            )
+                            auto_closed.append(res)
+                            t1_ceil = self._round_tick(pos.entry_price - (pos.entry_price - pos.target_2) * 0.50, pos.symbol)
+                            new_runner_sl = min(x for x in (pos.stop_loss or t1_ceil, t1_ceil, self._round_tick(current_price * 1.15, pos.symbol)) if x > 0)
+                            self._trail_stop_and_clear_target(pos.id, new_sl=new_runner_sl, target_col="target_2", is_short=True)
+                            continue
+                        else:
+                            res = self.close_position(
+                                position_id=pos.id, price=current_price, quantity=pos.quantity,
+                                reason=f"Target 2 Hit (T2: ₹{pos.target_2:,.2f})"
+                            )
+                            auto_closed.append(res)
+                            continue
+                    elif pos.target_3 > 0 and pos.quantity > 1:
+                        half_qty = max(1, pos.quantity // 2)
+                        res = self.close_position(
+                            position_id=pos.id, price=current_price, quantity=half_qty,
+                            reason=f"Target 2 Hit Partial (T2: ₹{pos.target_2:,.2f})"
+                        )
+                        auto_closed.append(res)
+                        t1_ceil = self._round_tick(pos.entry_price - (pos.entry_price - pos.target_2) * 0.50, pos.symbol)
+                        new_runner_sl = min(x for x in (pos.stop_loss or t1_ceil, t1_ceil, self._round_tick(current_price * 1.15, pos.symbol)) if x > 0)
+                        self._trail_stop_and_clear_target(pos.id, new_sl=new_runner_sl, target_col="target_2", is_short=True)
+                        continue
+                    else:
+                        res = self.close_position(
+                            position_id=pos.id, price=current_price, quantity=pos.quantity,
+                            reason=f"Target 2 Hit (T2: ₹{pos.target_2:,.2f})"
+                        )
+                        auto_closed.append(res)
+                        continue
+
+                # Check Target 1 for Short
+                if pos.target_1 > 0 and current_price <= pos.target_1:
+                    fno_lot = self._get_fno_lot_size(pos)
+                    be_minus = self._round_tick(pos.entry_price * 0.995, pos.symbol)
+                    if fno_lot > 0:
+                        total_lots = pos.quantity // fno_lot
+                        if pos.target_2 > 0 or pos.target_3 > 0:
+                            if total_lots >= 2:
+                                book_lots = max(1, min(total_lots - 1, int(round(total_lots * 0.33))))
+                                book_qty = book_lots * fno_lot
+                                res = self.close_position(
+                                    position_id=pos.id, price=current_price, quantity=book_qty,
+                                    reason=f"Target 1 Hit Partial ({book_lots} lot(s) @ T1: ₹{pos.target_1:,.2f})"
+                                )
+                                auto_closed.append(res)
+                            new_sl = min(pos.stop_loss, be_minus) if pos.stop_loss > 0 else be_minus
+                            self._trail_stop_and_clear_target(pos.id, new_sl=new_sl, target_col="target_1", is_short=True)
+                            continue
+                        else:
+                            res = self.close_position(
+                                position_id=pos.id, price=current_price, quantity=pos.quantity,
+                                reason=f"Target 1 Hit (T1: ₹{pos.target_1:,.2f})"
+                            )
+                            auto_closed.append(res)
+                            continue
+                    elif (pos.target_2 > 0 or pos.target_3 > 0) and pos.quantity > 1:
+                        third_qty = max(1, int(round(pos.quantity * 0.33)))
+                        res = self.close_position(
+                            position_id=pos.id, price=current_price, quantity=third_qty,
+                            reason=f"Target 1 Hit Partial (T1: ₹{pos.target_1:,.2f})"
+                        )
+                        auto_closed.append(res)
+                        new_sl = min(pos.stop_loss, be_minus) if pos.stop_loss > 0 else be_minus
+                        self._trail_stop_and_clear_target(pos.id, new_sl=new_sl, target_col="target_1", is_short=True)
+                        continue
+                    else:
+                        res = self.close_position(
+                            position_id=pos.id, price=current_price, quantity=pos.quantity,
+                            reason=f"Target 1 Hit (T1: ₹{pos.target_1:,.2f})"
+                        )
+                        auto_closed.append(res)
+                        continue
 
         self._record_portfolio_snapshot()
         return auto_closed
@@ -972,15 +1163,23 @@ class PaperTrader:
             cursor.execute(f"UPDATE positions SET {target_col} = 0.0 WHERE id = ?", (pos_id,))
             conn.commit()
 
-    def _trail_stop_and_clear_target(self, pos_id: int, new_sl: float, target_col: str):
-        """Move stop-loss to breakeven or new level and clear the achieved target."""
+    def _trail_stop_and_clear_target(self, pos_id: int, new_sl: float, target_col: str, is_short: bool = False):
+        """Move stop-loss in the favorable direction (up for LONG, down for SHORT) and clear the achieved target."""
         with self._get_connection() as conn:
             cursor = conn.cursor()
-            cursor.execute(f"""
-                UPDATE positions
-                SET {target_col} = 0.0, stop_loss = MAX(stop_loss, ?)
-                WHERE id = ?
-            """, (new_sl, pos_id))
+            if is_short:
+                cursor.execute(f"""
+                    UPDATE positions
+                    SET {target_col} = 0.0,
+                        stop_loss = CASE WHEN stop_loss > 0 THEN MIN(stop_loss, ?) ELSE ? END
+                    WHERE id = ?
+                """, (new_sl, new_sl, pos_id))
+            else:
+                cursor.execute(f"""
+                    UPDATE positions
+                    SET {target_col} = 0.0, stop_loss = MAX(stop_loss, ?)
+                    WHERE id = ?
+                """, (new_sl, pos_id))
             conn.commit()
 
     # ════════════════════════════════════════════════════════

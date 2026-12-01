@@ -196,6 +196,36 @@ class DataFetcher:
             return cached_df
 
         try:
+            # Prefer real-time Angel One SmartAPI candles for Indian & MCX symbols when connected
+            if interval in {"1m", "5m", "15m", "30m", "1h", "1d"}:
+                try:
+                    from core.broker_angelone import get_angelone_broker
+                    broker = get_angelone_broker()
+                    if broker.ensure_logged_in():
+                        resolved = broker.resolve_yfinance_symbol(clean_symbol)
+                        if resolved is not None:
+                            exch, _, token = resolved
+                            days_map = {"1d": 2, "5d": 7, "1mo": 30, "2mo": 60, "60d": 60, "3mo": 90, "6mo": 180, "1y": 365, "2y": 730}
+                            lookback_days = days_map.get(period, 30 if interval == "1d" else 10)
+                            now_dt = datetime.now()
+                            start_hhmm = "09:00" if exch == "MCX" else "09:15"
+                            from_dt = (now_dt - timedelta(days=lookback_days)).strftime(f"%Y-%m-%d {start_hhmm}")
+                            to_dt = now_dt.strftime("%Y-%m-%d %H:%M")
+                            ao_df = broker.get_historical_candles(exch, token, interval, from_dt, to_dt)
+                            if ao_df is not None and not ao_df.empty:
+                                ao_df.index.name = "Date"
+                                ao_df["Returns"] = ao_df["Close"].pct_change()
+                                close_ratio = ao_df["Close"] / ao_df["Close"].shift(1)
+                                close_ratio = close_ratio.where(close_ratio > 0, np.nan)
+                                ao_df["Log_Returns"] = np.log(close_ratio)
+                                self._save_df_to_cache(ao_df, cache_path)
+                                return ao_df
+                            if exch == "MCX":
+                                logger.warning("Angel One MCX historical candles empty for %s (%s); skipping USD Yahoo fallback", clean_symbol, resolved[1])
+                                return pd.DataFrame()
+                except Exception as ao_err:
+                    logger.debug("Angel One candle fallback to yfinance for %s: %s", clean_symbol, ao_err)
+
             logger.info("Fetching market data for %s (period=%s, interval=%s)", clean_symbol, period, interval)
             ticker = yf.Ticker(clean_symbol)
             df = ticker.history(period=period, interval=interval, auto_adjust=True)
@@ -415,6 +445,28 @@ class DataFetcher:
         now_ts = datetime.now().isoformat()
 
         try:
+            # Prefer live Angel One SmartAPI LTP / WebSocket tick when connected
+            try:
+                from core.broker_angelone import get_angelone_broker
+                broker = get_angelone_broker()
+                if broker.ensure_logged_in():
+                    resolved = broker.resolve_yfinance_symbol(clean_symbol)
+                    if resolved is not None:
+                        exch, tsym, token = resolved
+                        ao_ltp = broker.get_best_ltp(exch, tsym, token)
+                        if ao_ltp is not None and ao_ltp > 0:
+                            return {
+                                "symbol": clean_symbol,
+                                "price": round(float(ao_ltp), 4),
+                                "change": 0.0,
+                                "change_pct": 0.0,
+                                "volume": 0,
+                                "timestamp": now_ts,
+                                "source": "AngelOne SmartAPI",
+                            }
+            except Exception as ao_err:
+                logger.debug("Angel One LTP fallback to yfinance for %s: %s", clean_symbol, ao_err)
+
             ticker = yf.Ticker(clean_symbol)
             fast_info = getattr(ticker, "fast_info", None)
 

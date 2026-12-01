@@ -42,14 +42,35 @@ No trade is taken from a single indicator. Every candidate is scored across **9 
 - **Bearish:** Shooting Star (`+2`), Bearish Engulfing (`+3`), Evening Star (`+3`), Three Black Crows (`+3`), Dark Cloud Cover (`+2`), Gravestone Doji (`+2`)
 - **Neutral:** Doji (`body < 10%` of total candle range)
 
-### Chart Patterns & Levels
+### Chart Patterns & Fast Evaluation
 - **Double Bottom** (Bullish reversal: 2 swing lows within `2%`, neckline breakout)
 - **Double Top** (Bearish reversal: 2 swing highs within `2%`, neckline breakdown)
 - **Automatic Swing High/Low Support & Resistance Clustering**
+- **Performance Optimization (`v2.0+`):** `_score_chart_pattern()` invokes `pattern_detector.chart.detect_all(df.tail(80))` directly, and `ConfluenceEngine.analyze(..., precomputed=True)` reuses causal indicators calculated once in `Backtester`.
 
 ---
 
-## 4. AI News Sentiment (`SentimentAnalyzer`)
+## 4. Intraday Quality Gates (`ConfluenceEngine.passes_quality_filters`)
+Shared identically by **AutoTrader** and **Backtester** before taking any directional intraday entry (`5m`, `15m`, `1h`):
+
+| Rule | Condition | Action |
+|---|---|---|
+| **1D Counter-Trend Guard** | Intraday signal opposes Higher Timeframe (`1d`) trend (`Counter-trend setup` warning) | Requires **`Score >= 10/15` (`Grade A / A+`)** |
+| **Chop / Ranging Filter** | `Sideways/Ranging` or `Volatile Chop` regime | Requires **`Score >= 9/15`** *(prevents chop whipsaws)* |
+| **Extreme Volatility Filter** | `Extreme Volatility` regime | Requires **`Score >= 11/15`** |
+| **MCX Morning Liquidity Gate** | Commodity before `14:00 IST` (pre-Europe/US overlap) | Requires **`Score >= 9/15`** |
+| **MCX Pre-Close Cutoff** | Commodity at or after `22:45 IST` (ahead of `23:30` close) | New entries paused |
+
+---
+
+## 5. Weighted Index Constituent Breadth (`IndexBreadthEngine`)
+- Analyzes heavyweight stocks for **`NIFTY`**, **`BANKNIFTY`**, and **`SENSEX`** (`VWAP`, `EMA 8/21`, `RSI`, `Day %`):
+  - **Fakeout Filter:** Blocks `LONG` index trades if weighted breadth `<= -15%`, and blocks `SHORT` index trades if breadth `>= +15%`.
+  - **Conviction Boost:** Upgrades Confluence by `+1` (`|breadth| >= 45%`) or `+2` (`|breadth| >= 65%`) when constituents strongly confirm.
+
+---
+
+## 6. AI News Sentiment (`SentimentAnalyzer`)
 - **100% Free & Offline:** Uses `VADER` enhanced with 30+ financial keywords (`bullish`, `bearish`, `surge`, `plunge`, `breakout`, `upgrade`, `downgrade`, `outperform`, etc.).
 - **Free RSS Feeds:** Yahoo Finance, Economic Times Markets, Moneycontrol, Livemint, BBC Business, CNBC.
 - **Recency Weighting:** Headlines from last `6h = 3×`, `12h = 2×`, `48h = 1×`.

@@ -4,16 +4,18 @@
 
 ---
 
-## 1. Data Feeds & Cache TTL (`DataFetcher`)
-- **Primary Source:** `yfinance` (100% free, no API keys)
-- **Cache Expiration (TTL):**
-  - Intraday candles (`1m`, `5m`, `15m`, `1h`): **`60 seconds`** (`1 minute`)
-  - Daily candles (`1d`): **`300 seconds`** (`5 minutes`)
-  - `get_realtime_price()`: **No cache** (live fetch every scan cycle)
-- **Multi-Timeframe Pairing (`AutoTrader`):**
+## 1. Data Feeds & Cache TTL (`AngelOneBroker` + `DataFetcher`)
+- **Primary Source (NSE Equities, Indices & MCX Commodities):** **Angel One SmartAPI** ([broker_angelone.py](../core/broker_angelone.py)) — live `SmartWebSocketV2` ticks + REST `ltpData`, `getMarketData("FULL")`, and `getCandleData` (serialized `0.55s` rate lock + `AB1004`/`AB1019`/`AB1021` retry).
+  - MCX proxy tickers (`GC=F`, `SI=F`, `CL=F`, `NG=F`) resolve automatically via `resolve_mcx_future()` to liquid `MCX FUTCOM` contracts (`GOLD`, `SILVER`, `CRUDEOIL`, `NATURALGAS`), skipping USD COMEX fallback so INR prices never mix with USD.
+- **Secondary Fallback (Non-MCX Symbols / Offline):** `yfinance` (free market history when Angel One is unavailable).
+- **Cache Expiration (TTL) & Lookbacks (`DataFetcher`):**
+  - Intraday candles (`1m`, `5m`, `15m`, `30m`, `1h`): **`60 seconds`** (`1 minute`), `days_map` supports `"1d"`, `"5d"`, `"1mo"`, `"2mo"`, `"60d"`, `"3mo"`, `"6mo"`, `"1y"`, `"2y"`.
+  - Daily candles (`1d`): **`300 seconds`** (`5 minutes`).
+  - `get_realtime_price()`: **Live WebSocket tick → Angel One REST → yfinance** (no stale CSV cache).
+- **Multi-Timeframe Pairing (`AutoTrader` & `Backtester`):**
   - `5m` mode → `5d` of `5m` candles (primary) + `6mo` of `1d` candles (higher TF)
-  - `15m` mode *(default)* → `1mo` of `15m` candles (primary) + `6mo` of `1d` candles (higher TF)
-  - `1d` mode → `6mo` of `1d` candles
+  - `15m` mode *(recommended)* → `1mo` (live) / `60d` (backtest) of `15m` candles + `6mo`/`1y` of `1d` candles (higher TF)
+  - `1d` mode → `6mo`–`2y` of `1d` candles
 
 ---
 

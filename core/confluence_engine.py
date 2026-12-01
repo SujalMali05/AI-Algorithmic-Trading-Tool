@@ -202,7 +202,8 @@ class ConfluenceEngine:
         df_lower_tf: Optional[pd.DataFrame] = None,
         sentiment_result: Any = None,
         symbol: str = "",
-        current_price: Optional[float] = None
+        current_price: Optional[float] = None,
+        precomputed: bool = False,
     ) -> TradeDecision:
         """
         Main method: run all analysis layers and produce a TradeDecision.
@@ -252,7 +253,7 @@ class ConfluenceEngine:
             )
 
         # Standardize columns and calculate indicators
-        df_proc = self._prepare_dataframe(df)
+        df_proc = self._prepare_dataframe(df, precomputed=precomputed)
 
         # Determine current market price
         if current_price is None or current_price <= 0:
@@ -276,7 +277,7 @@ class ConfluenceEngine:
         # 2. Higher Timeframe Trend Layer (0-1 pts)
         # -------------------------------------------------------------
         if df_higher_tf is not None and isinstance(df_higher_tf, pd.DataFrame) and len(df_higher_tf) >= 5:
-            df_htf_proc = self._prepare_dataframe(df_higher_tf)
+            df_htf_proc = self._prepare_dataframe(df_higher_tf, precomputed=precomputed)
             htf_detail = self._score_higher_tf(df_htf_proc)
         else:
             htf_detail = SignalDetail(
@@ -1124,11 +1125,15 @@ class ConfluenceEngine:
         """
         name = "Chart Pattern"
         try:
-            # Method 1: Use PatternDetector if available
+            # Method 1: Use ChartPatternDetector directly when available (avoids unused candlestick/S&R passes)
             if self.pattern_detector is not None:
                 try:
-                    res = self.pattern_detector.analyze(df)
-                    chart_pats = res.get("chart_patterns", [])
+                    df_pat = df.tail(80) if len(df) > 80 else df
+                    if hasattr(self.pattern_detector, "chart") and hasattr(self.pattern_detector.chart, "detect_all"):
+                        chart_pats = self.pattern_detector.chart.detect_all(df_pat)
+                    else:
+                        res = self.pattern_detector.analyze(df_pat)
+                        chart_pats = res.get("chart_patterns", [])
                     if chart_pats:
                         top = chart_pats[0]
                         p_name = getattr(top, "name", str(top))
@@ -1414,12 +1419,15 @@ class ConfluenceEngine:
             target_3 = entry_price - (risk_per_share * 3.5)        # 3.5R runner
             rr = round(TP2_RATIO, 2)
 
+        def _tick05(px: float) -> float:
+            return round(max(0.05, round(float(px) * 20.0) / 20.0), 2)
+
         return {
-            "entry_price": round(entry_price, 2),
-            "stop_loss": round(max(0.01, stop_loss), 2),
-            "target_1": round(max(0.01, target_1), 2),
-            "target_2": round(max(0.01, target_2), 2),
-            "target_3": round(max(0.01, target_3), 2),
+            "entry_price": _tick05(entry_price),
+            "stop_loss": _tick05(stop_loss),
+            "target_1": _tick05(target_1),
+            "target_2": _tick05(target_2),
+            "target_3": _tick05(target_3),
             "risk_reward_ratio": rr,
         }
 
@@ -1576,14 +1584,64 @@ class ConfluenceEngine:
         logger.info(f"Scan complete. {len(decisions)} actionable trades found.")
         return decisions
 
+    @staticmethod
+    def passes_quality_filters(
+        decision: Any,
+        is_intraday: bool = True,
+        effective_score: Optional[int] = None,
+        bar_hour_ist: Optional[int] = None,
+        bar_minute_ist: int = 0,
+        is_mcx: bool = False,
+    ) -> Tuple[bool, str]:
+        """
+        Shared directional entry quality gate used by both AutoTrader and Backtester:
+        1. Counter-trend setups vs Higher Timeframe (1d) on intraday require Grade A (>= 10/15).
+        2. Sideways/Ranging or Volatile Chop intraday regimes require Score >= 9/15;
+           Extreme Volatility requires Score >= 11/15.
+        3. MCX commodities during low-liquidity morning chop (< 14:00 IST) require Score >= 9/15
+           and pause new intraday entries after 22:45 IST before the 23:30 IST close.
+        """
+        score = int(effective_score if effective_score is not None else getattr(decision, "confluence_score", 0))
+        direction = str(getattr(decision, "direction", "NONE"))
+        if direction not in ("LONG", "SHORT"):
+            return True, ""
+
+        if not is_intraday:
+            return True, ""
+
+        warnings = getattr(decision, "warnings", []) or []
+        is_counter_trend = any("Counter-trend setup" in str(w) for w in warnings)
+        if is_counter_trend and score < 10:
+            return False, f"Counter-trend vs 1D HTF blocked (Score {score}/15 < 10)"
+
+        regime_up = str(getattr(decision, "market_regime", "") or "").upper()
+        if "EXTREME" in regime_up and score < 11:
+            return False, f"Extreme Volatility blocked (Score {score}/15 < 11)"
+        if ("RANGING" in regime_up or "SIDEWAYS" in regime_up or "CHOP" in regime_up) and score < 9:
+            return False, f"{getattr(decision, 'market_regime', 'Choppy')} regime blocked (Score {score}/15 < 9)"
+
+        if is_mcx and bar_hour_ist is not None:
+            if (bar_hour_ist == 22 and bar_minute_ist >= 45) or bar_hour_ist >= 23:
+                return False, "MCX late-session cutoff (>= 22:45 IST)"
+            if bar_hour_ist < 14 and score < 9:
+                return False, f"MCX morning low-liquidity (< 14:00 IST) requires Score >= 9 (got {score}/15)"
+
+        return True, ""
+
     # -------------------------------------------------------------------------
     # Internal DataFrame & Indicator Helper
     # -------------------------------------------------------------------------
-    def _prepare_dataframe(self, df: pd.DataFrame) -> pd.DataFrame:
+    def _prepare_dataframe(self, df: pd.DataFrame, precomputed: bool = False) -> pd.DataFrame:
         """
         Standardizes columns and computes all needed indicators.
         Uses TechnicalIndicators if available, or calculates reliable fallbacks.
+        When precomputed=True and core indicator columns exist, avoids redundant O(N) recomputation.
         """
+        if precomputed and all(
+            c in df.columns for c in ("EMA_8", "EMA_21", "EMA_55", "EMA_200", "ATR", "RSI", "MACD")
+        ):
+            return df
+
         df_out = df.copy()
 
         # Standardize column casing
