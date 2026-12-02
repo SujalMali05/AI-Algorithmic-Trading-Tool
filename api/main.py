@@ -1185,7 +1185,9 @@ async def get_market_session() -> MarketSessionResponse:
         }
         is_weekday = now_ist.weekday() < 5
         t_now = now_ist.time()
-        in_mis_window = is_weekday and (15, 15) <= (t_now.hour, t_now.minute) <= (15, 30)
+        in_mis_window = is_weekday and (15, 15) <= (t_now.hour, t_now.minute) < (15, 30)
+        in_fno_sq_window = is_weekday and (15, 25) <= (t_now.hour, t_now.minute) < (15, 30)
+        in_mcx_sq_window = is_weekday and (23, 25) <= (t_now.hour, t_now.minute) < (23, 30)
 
         return MarketSessionResponse(
             session_mode=mode,
@@ -1196,6 +1198,8 @@ async def get_market_session() -> MarketSessionResponse:
                 "equity_and_index": mode == "FULL_MARKET",
                 "commodity": mode in ("FULL_MARKET", "COMMODITY_ONLY"),
                 "mis_square_off": in_mis_window,
+                "index_fno_square_off": in_fno_sq_window,
+                "commodity_square_off": in_mcx_sq_window,
             },
         )
     except HTTPException:
@@ -1749,14 +1753,28 @@ async def get_stock_confluence_analysis(
             if cur_px <= 0:
                 cur_px = _finite_float(df["Close"].iloc[-1])
 
+            df_higher = None
+            if interval in {"1m", "5m", "15m", "30m", "1h"}:
+                df_higher = fetcher.get_stock_data(canonical_sym, period="6mo", interval="1d")
+                if df_higher is not None and df_higher.empty:
+                    df_higher = None
+
+            if canonical_sym in {"^NSEI", "^NSEBANK", "^BSESN"}:
+                sent_ctx = bot._get_macro_news_sentiment("india")
+            elif canonical_sym in {"CL=F", "GC=F", "SI=F", "NG=F"}:
+                sent_ctx = bot._get_macro_news_sentiment("global")
+            else:
+                sent_ctx = bot._get_equity_sentiment(canonical_sym)
+
             prepared = bot.confluence._prepare_dataframe(df.copy())
             decision = bot.confluence.analyze(
                 prepared,
-                df_higher_tf=None,
+                df_higher_tf=df_higher,
                 df_lower_tf=None,
-                sentiment_result=None,
+                sentiment_result=sent_ctx,
                 symbol=canonical_sym,
                 current_price=cur_px,
+                precomputed=True,
             )
 
             latest = prepared.iloc[-1]

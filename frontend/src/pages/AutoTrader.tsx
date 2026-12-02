@@ -96,6 +96,7 @@ const DEFAULT_CONFIG: AutoTraderConfig = {
   fno_exit_profile: 'BOTH',
   fno_max_one_per_underlying: true,
   enable_index_breadth: true,
+  fno_intraday_square_off: true,
 };
 
 export function AutoTrader() {
@@ -719,9 +720,9 @@ export function AutoTrader() {
               <span className="font-semibold text-[#4ecdc4]">{botStatus?.last_scan ?? 'Never'}</span>
             </div>
             <div className="col-span-2 text-[11px] text-[#64748b] space-y-0.5 pt-1">
-              <p>• 09:15–15:30 IST: NSE/BSE Equity + Index F&O + MCX Commodities</p>
-              <p>• 09:00–09:15 & 15:30–23:30 IST: Commodity-Only (Equity & Index closed)</p>
-              <p>• 15:15–15:30 IST: Auto MIS Equity Square-Off</p>
+              <p>• 09:15–15:30 IST: NSE/BSE Equity + Index F&amp;O + MCX Commodities</p>
+              <p>• 09:00–09:15 &amp; 15:30–23:30 IST: Commodity-Only (Equity &amp; Index closed)</p>
+              <p>• Auto Sq-Off: Equity 3:15 PM · NIFTY/BN/SENSEX 3:25 PM · MCX 11:25 PM</p>
             </div>
           </div>
         </div>
@@ -923,6 +924,7 @@ export function AutoTrader() {
               [
                 { key: 'demo_24_7', label: 'Demo 24/7' },
                 { key: 'mis_intraday_mode', label: 'MIS 3:15 Sq-Off' },
+                { key: 'fno_intraday_square_off', label: 'F&O 3:25 / MCX 11:25 Sq-Off' },
                 { key: 'enable_reversal_guardian', label: 'Reversal Guardian' },
                 { key: 'enable_index_breadth', label: 'Index Breadth' },
                 { key: 'fno_max_one_per_underlying', label: '1 F&O / Asset' },

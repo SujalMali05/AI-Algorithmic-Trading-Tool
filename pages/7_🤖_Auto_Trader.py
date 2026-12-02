@@ -538,6 +538,10 @@ with col_cfg:
         with c6:
             demo_24_7 = st.checkbox("24/7 Demo Mode", value=bot.config.demo_24_7)
             mis_intraday_mode = st.checkbox("MIS 3:15 PM Sq-Off", value=getattr(bot.config, "mis_intraday_mode", True))
+            fno_intraday_square_off = st.checkbox(
+                "F&O 3:25 PM & MCX 11:25 PM Sq-Off",
+                value=getattr(bot.config, "fno_intraday_square_off", True),
+            )
             enable_reversal_guardian = st.checkbox("Reversal Guardian", value=getattr(bot.config, "enable_reversal_guardian", True))
 
         if st.button("💾 Apply & Save Configuration", type="primary", use_container_width=True):
@@ -564,6 +568,7 @@ with col_cfg:
                 fno_exit_profile=fno_exit_profile,
                 fno_max_one_per_underlying=fno_max_one_per_underlying,
                 enable_index_breadth=enable_index_breadth,
+                fno_intraday_square_off=fno_intraday_square_off,
             ))
             st.toast("Configuration saved permanently!", icon="✅")
             st.rerun()

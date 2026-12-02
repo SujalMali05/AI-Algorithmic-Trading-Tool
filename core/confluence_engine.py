@@ -298,7 +298,7 @@ class ConfluenceEngine:
         # 4. Lower Timeframe Entry Pattern (0-1 pts)
         # -------------------------------------------------------------
         if df_lower_tf is not None and isinstance(df_lower_tf, pd.DataFrame) and len(df_lower_tf) >= 3:
-            df_ltf_proc = self._prepare_dataframe(df_lower_tf)
+            df_ltf_proc = self._prepare_dataframe(df_lower_tf, precomputed=precomputed)
             ltf_detail = self._score_lower_tf_entry(df_ltf_proc)
         else:
             ltf_detail = SignalDetail(
@@ -967,7 +967,7 @@ class ConfluenceEngine:
                     description=f"Bullish volume divergence: Price declining on low volume ({vol_ratio:.1f}x SMA) with accumulation."
                 )
 
-            # Bullish Volume Confirmation
+            # Bullish Volume Confirmation (require genuine above-average participation >= 1.2x SMA)
             if vol_ratio >= 1.5 and above_vwap and obv_rising:
                 return SignalDetail(
                     name=name,
@@ -976,16 +976,16 @@ class ConfluenceEngine:
                     max_score=2,
                     description=f"Strong institutional volume ({vol_ratio:.1f}x 20SMA) + price above VWAP + rising OBV."
                 )
-            elif (vol_ratio >= 1.2 and above_vwap) or (above_vwap and obv_rising):
+            elif vol_ratio >= 1.2 and above_vwap and obv_rising:
                 return SignalDetail(
                     name=name,
                     signal="BULLISH",
                     score=1,
                     max_score=2,
-                    description=f"Moderate volume confirmation ({vol_ratio:.1f}x 20SMA) with price above VWAP."
+                    description=f"Moderate volume confirmation ({vol_ratio:.1f}x 20SMA) with price above VWAP and rising OBV."
                 )
 
-            # Bearish Volume Confirmation
+            # Bearish Volume Confirmation (require genuine above-average participation >= 1.2x SMA)
             elif vol_ratio >= 1.5 and below_vwap and obv_falling:
                 return SignalDetail(
                     name=name,
@@ -994,13 +994,13 @@ class ConfluenceEngine:
                     max_score=2,
                     description=f"Heavy distribution volume ({vol_ratio:.1f}x 20SMA) + price below VWAP + falling OBV."
                 )
-            elif (vol_ratio >= 1.2 and below_vwap) or (below_vwap and obv_falling):
+            elif vol_ratio >= 1.2 and below_vwap and obv_falling:
                 return SignalDetail(
                     name=name,
                     signal="BEARISH",
                     score=1,
                     max_score=2,
-                    description=f"Moderate selling pressure ({vol_ratio:.1f}x 20SMA) with price below VWAP."
+                    description=f"Moderate selling pressure ({vol_ratio:.1f}x 20SMA) with price below VWAP and falling OBV."
                 )
 
             # Neutral

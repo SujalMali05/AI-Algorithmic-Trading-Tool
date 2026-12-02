@@ -14,7 +14,7 @@ No trade is taken from a single indicator. Every candidate is scored across **9 
 | 2 | **Higher Timeframe (`1d`) Trend** | `1` | `1` if `Close > EMA(55)` (for Long) or `Close < EMA(55)` (for Short) |
 | 3 | **Primary Timeframe Signal** | `3` | `EMA(8/21/55)` alignment + `RSI(14)` + `MACD` histogram + `SuperTrend(10,3)` |
 | 4 | **Lower TF / Candlestick Pattern** | `1` | `1` if bullish/bearish candlestick reversal/continuation pattern detected |
-| 5 | **Volume Confirmation** | `2` | `Volume > 1.5× SMA(20)`, `OBV` confirming direction, `Price` vs `VWAP` |
+| 5 | **Volume Confirmation** | `2` | **`+2`**: `Vol >= 1.5× SMA(20)` + `Price` vs `VWAP` + confirming `OBV`; **`+1`**: `Vol >= 1.2× SMA(20)` + `Price` vs `VWAP` + confirming `OBV` *(low-volume drift < 1.2× scores `0`)* |
 | 6 | **AI News Sentiment** | `2` | Finance-enhanced VADER NLP score (`> +0.3` / `< -0.3` = `+1`, `> +0.5` / `< -0.5` = `+2`) |
 | 7 | **Chart Pattern** | `2` | Double Bottom/Top, Swing Breakout confirmation |
 | 8 | **Clear Path Ahead (S/R)** | `1` | `1` if no major Resistance (Long) or Support (Short) blocking immediate move |
@@ -70,7 +70,12 @@ Shared identically by **AutoTrader** and **Backtester** before taking any direct
 
 ---
 
-## 6. AI News Sentiment (`SentimentAnalyzer`)
+## 6. AI News Sentiment (`SentimentAnalyzer`) & Market-Aligned Live Wiring
 - **100% Free & Offline:** Uses `VADER` enhanced with 30+ financial keywords (`bullish`, `bearish`, `surge`, `plunge`, `breakout`, `upgrade`, `downgrade`, `outperform`, etc.).
 - **Free RSS Feeds:** Yahoo Finance, Economic Times Markets, Moneycontrol, Livemint, BBC Business, CNBC.
 - **Recency Weighting:** Headlines from last `6h = 3×`, `12h = 2×`, `48h = 1×`.
+- **Market-Aligned AutoTrader & API Wiring (`v2.2`):**
+  - **Indian Indices & Equities:** AutoTrader and `/api/stock/{symbol}/analysis` feed `get_market_mood("india")` (300s TTL cache) for Indices (`NIFTY`, `BANKNIFTY`, `SENSEX`) and 15m-cached per-ticker `SentimentAnalyzer.analyze(symbol)` with `"india"` fallback for NSE Stocks.
+  - **MCX Commodities:** `CRUDEOIL`, `GOLD`, `SILVER`, `NATURALGAS` use `get_market_mood("global")`.
+  - **Index Spot Futures Volume Enrichment (`FUTIDX`):** `DataFetcher._enrich_index_spot_volume()` + `AngelOneBroker.resolve_index_future()` populates zero-volume Indian index spot intraday candles (`^NSEI`, `^NSEBANK`, `^BSESN`) with timestamp-matched near-month futures volume (`NIFTY29DEC26FUT`, `BANKNIFTY29DEC26FUT`, `SENSEX26DECFUT` etc.) while keeping Spot OHLC prices untouched.
+  - **Empirically Rejected Changes:** Multi-segment A/B backtesting showed that normalizing missing layers (`score × 15/12` or `15/13`) and forcing synthetic/lower-TF candlestick points degraded Profit Factor and Sharpe by inflating borderline setups into Grade A; both are intentionally kept disabled in favor of strict `≥ 1.2×` institutional Volume + real `FUTIDX` flow.

@@ -91,6 +91,7 @@ class AutoTraderConfig:
     fno_exit_profile: str = "BOTH"     # "BOTH" (Auto Intraday+Swing), "INTRADAY" (-15/+15/+28), "SWING" (-28/+35/+75)
     fno_max_one_per_underlying: bool = True  # Limit 1 active F&O contract per underlying (no overlapping strikes)
     enable_index_breadth: bool = True  # Weighted constituent breadth boost + fakeout filter for NIFTY/BANKNIFTY/SENSEX
+    fno_intraday_square_off: bool = True  # Auto square-off NIFTY/BANKNIFTY/SENSEX at 3:25 PM & Commodities at 11:25 PM IST
 
     def is_category_active(self, category: str) -> bool:
         """Return True only if the given category checkbox is ticked."""
@@ -121,13 +122,15 @@ class AutoTrader:
         self._running = False
         self._thread: Optional[threading.Thread] = None
         self._lock = threading.Lock()
+        self._sq_off_lock = threading.Lock()
         self._cycle_count = 0
         self._last_scan_time: Optional[str] = None
         self._daily_trades_count = 0
         self._daily_date = datetime.now(IST).date()
         self._symbol_cooldown: Dict[str, float] = {}  # symbol -> unlock timestamp
         self._reversal_streak: Dict[int, int] = {}    # pos_id -> consecutive opposite high-score cycles
-        self._macro_news_cache = (0.0, {"score": 0.0, "mood": "NEUTRAL"})
+        self._macro_news_cache: Dict[str, tuple] = {}
+        self._symbol_sentiment_cache: Dict[str, tuple] = {}
 
         self._logs: List[Dict] = self._load_logs()
 
@@ -488,6 +491,7 @@ class AutoTrader:
                     if sec > 0 and sec % 2 == 0:
                         try:
                             self._monitor_live_ticks_fast()
+                            self._run_scheduled_square_offs()
                         except Exception:
                             pass
                     time.sleep(1)
@@ -532,18 +536,16 @@ class AutoTrader:
         if getattr(self.config, "enable_reversal_guardian", True):
             closed_count += self._run_reversal_guardian(allow_equity_and_index, allow_commodity)
 
-        # 1b. MIS Intraday Auto Square-Off at 3:15 PM IST (Mon-Fri)
-        now_ist = datetime.now(IST)
-        in_sq_off_window = (
-            now_ist.weekday() < 5
-            and dt_time(15, 15) <= now_ist.time() <= dt_time(15, 30)
-        )
-        if getattr(self.config, "mis_intraday_mode", True) and in_sq_off_window:
-            sq_closed = self._auto_square_off_intraday()
-            closed_count += sq_closed
-            if not self.config.demo_24_7:
-                self._add_log("INFO", f"MIS Square-Off Window (15:15-15:30 IST): Closed {sq_closed} equity position(s). No new entries.")
-                return {"status": "MIS_SQUARE_OFF", "trades_placed": 0, "closed": closed_count}
+        # 1b. Scheduled Intraday Square-Offs (Mon-Fri IST):
+        #     - 15:15-15:30 IST: Equity MIS
+        #     - 15:25-15:30 IST: Index F&O (NIFTY, BANKNIFTY, SENSEX)
+        #     - 23:25-23:30 IST: MCX Commodities (CRUDEOIL, GOLD, SILVER, NATURALGAS)
+        windows = self._get_square_off_windows()
+        closed_count += self._run_scheduled_square_offs()
+
+        skip_new_equity = getattr(self.config, "mis_intraday_mode", True) and windows["equity"]
+        skip_new_index_fno = getattr(self.config, "fno_intraday_square_off", True) and windows["index_fno"]
+        skip_new_commodity = getattr(self.config, "fno_intraday_square_off", True) and windows["commodity"]
 
         # 2. Check Risk Limits & Max Positions
         open_positions = self.paper_trader.get_open_positions()
@@ -558,8 +560,8 @@ class AutoTrader:
         open_symbols = {p.symbol for p in open_positions}
         trades_placed = 0
 
-        # 3. Scan Index F&O Options (NIFTY / BANKNIFTY / SENSEX) — only 09:15-15:30 IST
-        if allow_equity_and_index:
+        # 3. Scan Index F&O Options (NIFTY / BANKNIFTY / SENSEX) — paused at 15:25-15:30 square-off window
+        if allow_equity_and_index and not skip_new_index_fno:
             if self.config.is_category_active("NIFTY_OPTIONS"):
                 if self._scan_and_trade_fno("NIFTY", open_symbols):
                     trades_placed += 1
@@ -575,8 +577,8 @@ class AutoTrader:
                     trades_placed += 1
                     self._daily_trades_count += 1
 
-        # 3b. Scan Commodity Options (CRUDEOIL / GOLD / SILVER / NATURALGAS) — 09:00-23:30 IST
-        if allow_commodity and self.config.is_category_active("COMMODITIES"):
+        # 3b. Scan Commodity Options (CRUDEOIL / GOLD / SILVER / NATURALGAS) — paused at 23:25-23:30 square-off window
+        if allow_commodity and not skip_new_commodity and self.config.is_category_active("COMMODITIES"):
             for comm_sym in COMMODITY_SPECS.keys():
                 if len(self.paper_trader.get_open_positions()) >= self.config.max_open_positions:
                     break
@@ -587,8 +589,7 @@ class AutoTrader:
                     self._daily_trades_count += 1
 
         # 4. Scan NSE Equity Watchlist — only 09:15-15:30 IST (and not during 15:15-15:30 MIS square-off)
-        skip_new_mis = getattr(self.config, "mis_intraday_mode", True) and in_sq_off_window
-        if allow_equity_and_index and not skip_new_mis and self.config.is_category_active("NSE_STOCKS"):
+        if allow_equity_and_index and not skip_new_equity and self.config.is_category_active("NSE_STOCKS"):
             for sym in DEFAULT_WATCHLIST_INDIA[:8]:
                 if len(self.paper_trader.get_open_positions()) >= self.config.max_open_positions:
                     break
@@ -688,19 +689,39 @@ class AutoTrader:
             )
         return len(closed_events)
 
-    def _get_macro_news_sentiment(self) -> dict:
-        """Fetch global/macro market mood every 5 minutes without spamming RSS feeds."""
+    def _get_macro_news_sentiment(self, market: str = "india") -> dict:
+        """Fetch market-aligned macro mood ('india' or 'global') every 5 minutes without spamming RSS feeds."""
+        mkt_key = str(market or "india").strip().lower()
         now_ts = time.time()
-        if now_ts - self._macro_news_cache[0] < 300:
-            return self._macro_news_cache[1]
+        cached_ts, cached_val = self._macro_news_cache.get(mkt_key, (0.0, {"score": 0.0, "mood": "NEUTRAL"}))
+        if now_ts - cached_ts < 300:
+            return cached_val
         try:
-            mood = self.sentiment.get_market_mood("global")
+            mood = self.sentiment.get_market_mood(mkt_key)
             if isinstance(mood, dict):
-                self._macro_news_cache = (now_ts, mood)
+                self._macro_news_cache[mkt_key] = (now_ts, mood)
                 return mood
         except Exception:
             pass
-        return self._macro_news_cache[1]
+        return cached_val
+
+    def _get_equity_sentiment(self, symbol: str):
+        """Fetch and cache ticker-specific equity news sentiment for 15 minutes, falling back to India macro mood."""
+        sym_key = str(symbol or "").strip().upper()
+        now_ts = time.time()
+        cached = self._symbol_sentiment_cache.get(sym_key)
+        if cached and (now_ts - cached[0] < 900):
+            return cached[1]
+        try:
+            res = self.sentiment.analyze(sym_key)
+            if res is not None and getattr(res, "news_count", 0) > 0:
+                self._symbol_sentiment_cache[sym_key] = (now_ts, res)
+                return res
+        except Exception:
+            pass
+        fallback = self._get_macro_news_sentiment("india")
+        self._symbol_sentiment_cache[sym_key] = (now_ts, fallback)
+        return fallback
 
     def _run_reversal_guardian(self, allow_equity_and_index: bool, allow_commodity: bool) -> int:
         """
@@ -713,8 +734,6 @@ class AutoTrader:
         if not open_pos:
             return 0
 
-        macro = self._get_macro_news_sentiment()
-        macro_score = float(macro.get("score", 0.0))
         closed_rev = 0
         decision_cache = {}
 
@@ -755,6 +774,10 @@ class AutoTrader:
                         f"🛡️ BREAKEVEN LOCKED {pos.symbol}: SL moved to ₹{be_sl:,.2f} (+{pos.unrealized_pnl_pct:.1f}% profit)",
                     )
 
+            pos_mkt = "global" if (is_fno and idx in COMMODITY_SPECS) else "india"
+            macro = self._get_macro_news_sentiment(pos_mkt)
+            macro_score = float(macro.get("score", 0.0))
+
             # Layer 2: Check Underlying Confluence & News Shock
             if underlying_yf not in decision_cache:
                 df, df_higher = self._get_primary_and_higher_df(underlying_yf)
@@ -762,8 +785,13 @@ class AutoTrader:
                     decision_cache[underlying_yf] = None
                 else:
                     df_ind = TechnicalIndicators.add_all_indicators(df)
+                    sent_ctx = macro if is_fno else self._get_equity_sentiment(underlying_yf)
                     decision_cache[underlying_yf] = self.confluence.analyze(
-                        df=df_ind, df_higher_tf=df_higher, symbol=underlying_yf
+                        df=df_ind,
+                        df_higher_tf=df_higher,
+                        sentiment_result=sent_ctx,
+                        symbol=underlying_yf,
+                        precomputed=True,
                     )
 
             dec = decision_cache[underlying_yf]
@@ -825,7 +853,14 @@ class AutoTrader:
 
         df_ind = TechnicalIndicators.add_all_indicators(df)
         regime = self.regime_detector.detect(df_ind)
-        decision = self.confluence.analyze(df=df_ind, df_higher_tf=df_higher, symbol=spec["yf_symbol"])
+        macro_sent = self._get_macro_news_sentiment("global" if index_symbol in COMMODITY_SPECS else "india")
+        decision = self.confluence.analyze(
+            df=df_ind,
+            df_higher_tf=df_higher,
+            sentiment_result=macro_sent,
+            symbol=spec["yf_symbol"],
+            precomputed=True,
+        )
 
         eff_score = decision.confluence_score
         eff_grade = decision.grade.value
@@ -970,7 +1005,14 @@ class AutoTrader:
             return False
 
         df_ind = TechnicalIndicators.add_all_indicators(df)
-        decision = self.confluence.analyze(df=df_ind, df_higher_tf=df_higher, symbol=symbol)
+        eq_sent = self._get_equity_sentiment(symbol)
+        decision = self.confluence.analyze(
+            df=df_ind,
+            df_higher_tf=df_higher,
+            sentiment_result=eq_sent,
+            symbol=symbol,
+            precomputed=True,
+        )
 
         min_req = GRADE_RANK.get(self.config.min_grade, 2)
         got_rank = GRADE_RANK.get(decision.grade.value, 0)
@@ -1029,23 +1071,106 @@ class AutoTrader:
             return True
         return False
 
-    def _auto_square_off_intraday(self) -> int:
-        """Close all open Equity MIS positions at 3:15 PM IST (never closes F&O or Commodities)."""
-        open_pos = self.paper_trader.get_open_positions()
+    @staticmethod
+    def _classify_position_segment(symbol: str) -> str:
+        """Classify a position symbol as 'INDEX_FNO', 'COMMODITY', or 'EQUITY'."""
+        parts = str(symbol or "").split()
+        if len(parts) == 3 and parts[2] in ("CE", "PE"):
+            if parts[0] in INDEX_SPECS:
+                return "INDEX_FNO"
+            if parts[0] in COMMODITY_SPECS:
+                return "COMMODITY"
+        return "EQUITY"
+
+    @staticmethod
+    def _get_square_off_windows(now_ist: Optional[datetime] = None) -> Dict[str, bool]:
+        """Return active Mon-Fri IST auto square-off windows per asset segment."""
+        now = now_ist if now_ist is not None else datetime.now(IST)
+        if now.weekday() >= 5:
+            return {"equity": False, "index_fno": False, "commodity": False}
+        t = now.time()
+        return {
+            "equity": dt_time(15, 15) <= t < dt_time(15, 30),
+            "index_fno": dt_time(15, 25) <= t < dt_time(15, 30),
+            "commodity": dt_time(23, 25) <= t < dt_time(23, 30),
+        }
+
+    def _get_live_exit_price(self, pos, oc_cache: Optional[dict] = None) -> float:
+        """Resolve live Angel One / option-chain / realtime exit price for square-off."""
+        sym = pos.symbol
+        parts = sym.split()
+        is_fno = len(parts) == 3 and parts[2] in ("CE", "PE") and parts[0] in ALL_FNO_SPECS
+        if is_fno:
+            idx, strike_str, opt_type = parts[0], parts[1], parts[2]
+            try:
+                from core.broker_angelone import get_angelone_broker
+                brk = get_angelone_broker()
+                if brk.ensure_logged_in():
+                    exp_str = self._extract_expiry(pos.notes)
+                    opt_res = brk.resolve_option_contract(sym, exp_str)
+                    if opt_res:
+                        ao_ltp = brk.get_best_ltp(opt_res[0], opt_res[1], opt_res[2])
+                        if ao_ltp is not None and ao_ltp > 0:
+                            return float(ao_ltp)
+            except Exception:
+                pass
+            try:
+                cache = oc_cache if oc_cache is not None else {}
+                if idx not in cache:
+                    cache[idx] = self.fno_engine.get_option_chain(idx)
+                oc_obj = cache[idx]
+                if oc_obj.spot_price > 0 and not oc_obj.chain_df.empty:
+                    match = oc_obj.chain_df[oc_obj.chain_df["Strike"] == float(strike_str)]
+                    if not match.empty:
+                        val = float(match.iloc[0][f"{opt_type}_LTP"])
+                        if val > 0:
+                            return val
+            except Exception:
+                pass
+        else:
+            try:
+                rt = self.fetcher.get_realtime_price(sym)
+                if rt and rt.get("price", 0) > 0:
+                    return float(rt["price"])
+            except Exception:
+                pass
+        return float(pos.current_price if pos.current_price > 0 else pos.entry_price)
+
+    def _auto_square_off_segment(self, target_segment: str, reason: str, log_prefix: str) -> int:
+        """Close all open positions belonging to target_segment ('EQUITY', 'INDEX_FNO', or 'COMMODITY')."""
+        with self._sq_off_lock:
+            open_pos = self.paper_trader.get_open_positions()
+            targets = [p for p in open_pos if self._classify_position_segment(p.symbol) == target_segment]
+            if not targets:
+                return 0
+            closed = 0
+            oc_cache: dict = {}
+            for pos in targets:
+                exit_px = self._get_live_exit_price(pos, oc_cache)
+                if exit_px <= 0:
+                    continue
+                res = self.paper_trader.close_position(pos.id, exit_px, reason=reason)
+                if res and "pnl" in res:
+                    closed += 1
+                    self._set_post_close_cooldown(pos.symbol, reason, side=pos.side)
+                    self._add_log(
+                        "TRADE",
+                        f"⏰ {log_prefix} {pos.symbol} @ ₹{exit_px:,.2f} | P&L ₹{res['pnl']:,.2f}",
+                    )
+            return closed
+
+    def _run_scheduled_square_offs(self, now_ist: Optional[datetime] = None) -> int:
+        """Execute segment-specific square-offs (3:15 PM Equity, 3:25 PM Index F&O, 11:25 PM Commodity)."""
+        windows = self._get_square_off_windows(now_ist)
         closed = 0
-        for pos in open_pos:
-            parts = pos.symbol.split()
-            is_fno = len(parts) == 3 and parts[2] in ("CE", "PE") and parts[0] in ALL_FNO_SPECS
-            if is_fno:
-                continue
-            rt = self.fetcher.get_realtime_price(pos.symbol)
-            exit_px = float(rt["price"]) if (rt and rt.get("price", 0) > 0) else pos.current_price
-            res = self.paper_trader.close_position(pos.id, exit_px, reason="MIS 3:15 PM Auto Square-Off")
-            if res and "pnl" in res:
-                closed += 1
-                self._symbol_cooldown[pos.symbol] = time.time() + 1800
-                self._add_log(
-                    "TRADE",
-                    f"MIS AUTO SQUARE-OFF {pos.symbol} @ ₹{exit_px:,.2f} | P&L ₹{res['pnl']:,.2f}",
-                )
+        if windows["equity"] and getattr(self.config, "mis_intraday_mode", True):
+            closed += self._auto_square_off_segment("EQUITY", "MIS 3:15 PM Auto Square-Off", "MIS AUTO SQUARE-OFF")
+        if windows["index_fno"] and getattr(self.config, "fno_intraday_square_off", True):
+            closed += self._auto_square_off_segment("INDEX_FNO", "Index F&O 3:25 PM Auto Square-Off", "F&O 3:25 PM SQUARE-OFF")
+        if windows["commodity"] and getattr(self.config, "fno_intraday_square_off", True):
+            closed += self._auto_square_off_segment("COMMODITY", "MCX Commodity 11:25 PM Auto Square-Off", "MCX 11:25 PM SQUARE-OFF")
         return closed
+
+    def _auto_square_off_intraday(self) -> int:
+        """Close all open Equity MIS positions at 3:15 PM IST."""
+        return self._auto_square_off_segment("EQUITY", "MIS 3:15 PM Auto Square-Off", "MIS AUTO SQUARE-OFF")

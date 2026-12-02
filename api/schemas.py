@@ -205,6 +205,7 @@ class AutoTraderConfigSchema(BaseModel):
     fno_exit_profile: str = "BOTH"
     fno_max_one_per_underlying: bool = True
     enable_index_breadth: bool = True
+    fno_intraday_square_off: bool = True
 
 
 class AutoTraderConfigUpdate(BaseModel):
@@ -223,6 +224,7 @@ class AutoTraderConfigUpdate(BaseModel):
     fno_exit_profile: Optional[str] = None
     fno_max_one_per_underlying: Optional[bool] = None
     enable_index_breadth: Optional[bool] = None
+    fno_intraday_square_off: Optional[bool] = None
 
     @field_validator("active_categories")
     @classmethod

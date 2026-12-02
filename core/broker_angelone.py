@@ -296,6 +296,56 @@ class AngelOneBroker:
 
         return ("MCX", str(chosen["symbol"]), str(chosen["token"]))
 
+    _INDEX_FUT_MAP: Dict[str, Tuple[str, str]] = {
+        "^NSEI": ("NFO", "NIFTY"),
+        "NIFTY": ("NFO", "NIFTY"),
+        "^NSEBANK": ("NFO", "BANKNIFTY"),
+        "BANKNIFTY": ("NFO", "BANKNIFTY"),
+        "^BSESN": ("BFO", "SENSEX"),
+        "SENSEX": ("BFO", "SENSEX"),
+    }
+
+    def resolve_index_future(
+        self, underlying: str
+    ) -> Optional[Tuple[str, str, str]]:
+        """
+        Resolve an Indian Index symbol ('^NSEI'/'NIFTY', '^NSEBANK'/'BANKNIFTY',
+        '^BSESN'/'SENSEX') to its nearest active liquid FUTIDX contract
+        (exchange, tradingsymbol, symboltoken) for futures volume enrichment.
+        """
+        key = str(underlying or "").strip().upper()
+        spec = self._INDEX_FUT_MAP.get(key)
+        if spec is None:
+            return None
+        target_exch, target_name = spec
+
+        self._load_scrip_cache()
+        if not self._scrip_cache:
+            return None
+
+        today = datetime.now().date()
+        matches = []
+        for row in self._scrip_cache:
+            if str(row.get("exch_seg", "")).upper() != target_exch:
+                continue
+            if str(row.get("instrumenttype", "")).upper() != "FUTIDX":
+                continue
+            if str(row.get("name", "")).upper() != target_name:
+                continue
+            exp_raw = str(row.get("expiry", "")).strip().upper()
+            try:
+                exp_dt = datetime.strptime(exp_raw, "%d%b%Y").date()
+            except ValueError:
+                continue
+            if exp_dt >= today:
+                matches.append((exp_dt, row))
+
+        if not matches:
+            return None
+        matches.sort(key=lambda x: x[0])
+        chosen = matches[0][1]
+        return (target_exch, str(chosen["symbol"]), str(chosen["token"]))
+
     def resolve_yfinance_symbol(self, symbol: str) -> Optional[Tuple[str, str, str]]:
         """
         Resolve a Yahoo Finance / internal symbol (e.g. 'HDFCBANK.NS', '^NSEBANK', 'CL=F', 'GC=F')
@@ -570,8 +620,8 @@ class AngelOneBroker:
             try:
                 with self._candle_lock:
                     elapsed = time.time() - self._last_candle_ts
-                    if elapsed < 0.55:
-                        time.sleep(0.55 - elapsed)
+                    if elapsed < 0.65:
+                        time.sleep(0.65 - elapsed)
                     resp = self._smart_api.getCandleData(params)
                     self._last_candle_ts = time.time()
 
@@ -590,12 +640,14 @@ class AngelOneBroker:
                 err = str((resp or {}).get("errorcode", "") or "")
                 # Retry on transient rate limit / gateway errors
                 if attempt < 2 and ("rate" in msg or "exceed" in msg or "too many" in msg or err in {"AB1004", "AB1019", "AB1021", "AG8001"} or not resp):
-                    time.sleep(1.1 * (attempt + 1))
+                    time.sleep(1.5 * (attempt + 1))
                     continue
                 return pd.DataFrame()
-            except Exception:
+            except Exception as exc:
                 if attempt < 2:
-                    time.sleep(1.1 * (attempt + 1))
+                    exc_str = str(exc).lower()
+                    delay = 2.0 * (attempt + 1) if ("rate" in exc_str or "exceed" in exc_str) else 1.1 * (attempt + 1)
+                    time.sleep(delay)
                     continue
                 return pd.DataFrame()
         return pd.DataFrame()

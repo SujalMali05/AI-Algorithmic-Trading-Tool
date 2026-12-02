@@ -46,8 +46,10 @@
 |---|---|---|
 | **`09:00 – 09:15 IST`** | `COMMODITY_ONLY` | **MCX Commodities** active; NSE/BSE Equity & Index F&O pre-open |
 | **`09:15 – 15:30 IST`** | `FULL_MARKET` | NSE/BSE Equity + Index F&O (`NIFTY`, `BANKNIFTY`, `SENSEX`) + MCX Commodities |
-| **`15:15 – 15:30 IST`** | `MIS_SQUARE_OFF` | Auto-closes **Equity MIS** stocks only *(never closes F&O/Commodities)* |
+| **`15:15 – 15:30 IST`** | `MIS_SQUARE_OFF` | Auto-closes **Equity MIS** stocks & blocks new Equity MIS entries |
+| **`15:25 – 15:30 IST`** | `INDEX_FNO_SQ_OFF` | Auto-closes **`NIFTY`**, **`BANKNIFTY`**, **`SENSEX`** F&O positions & blocks new Index F&O entries *(prevents overnight open gap-downs)* |
 | **`15:30 – 23:30 IST`** | `COMMODITY_ONLY` | NSE/BSE closed; fetches & trades **only MCX Commodities** |
+| **`23:25 – 23:30 IST`** | `MCX_SQUARE_OFF` | Auto-closes **`CRUDEOIL`**, **`GOLD`**, **`SILVER`**, **`NATURALGAS`** Commodity positions & blocks new Commodity entries |
 | **`23:30 – 09:00 IST` & Weekends** | `CLOSED` | Paused *(unless `24/7 Demo Mode` is enabled)* |
 
 - **Smart Timeframe-Aware, Direction-Only SL Cooldown (`AutoTrader` & `Backtester`):**

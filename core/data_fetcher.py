@@ -214,6 +214,7 @@ class DataFetcher:
                             ao_df = broker.get_historical_candles(exch, token, interval, from_dt, to_dt)
                             if ao_df is not None and not ao_df.empty:
                                 ao_df.index.name = "Date"
+                                ao_df = self._enrich_index_spot_volume(ao_df, clean_symbol, interval)
                                 ao_df["Returns"] = ao_df["Close"].pct_change()
                                 close_ratio = ao_df["Close"] / ao_df["Close"].shift(1)
                                 close_ratio = close_ratio.where(close_ratio > 0, np.nan)
@@ -253,6 +254,9 @@ class DataFetcher:
                 if col in df.columns:
                     df[col] = pd.to_numeric(df[col], errors="coerce")
 
+            # Enrich zero-volume Indian Index spot OHLC with institutional FUTIDX volume (prices stay Spot)
+            df = self._enrich_index_spot_volume(df, clean_symbol, interval)
+
             # Calculate returns and log returns
             if "Close" in df.columns:
                 df["Returns"] = df["Close"].pct_change()
@@ -272,6 +276,70 @@ class DataFetcher:
         except Exception as e:
             logger.error("Error fetching stock data for %s: %s", clean_symbol, e)
             return pd.DataFrame()
+
+    @staticmethod
+    def _to_ist_naive_index(idx: pd.Index) -> pd.DatetimeIndex:
+        dt_idx = pd.to_datetime(idx)
+        if getattr(dt_idx, "tz", None) is not None:
+            return dt_idx.tz_convert("Asia/Kolkata").tz_localize(None)
+        return dt_idx
+
+    def _enrich_index_spot_volume(
+        self, df: pd.DataFrame, clean_symbol: str, interval: str
+    ) -> pd.DataFrame:
+        """
+        Populate Volume on zero-volume Indian Index Spot intraday candles
+        (^NSEI, ^NSEBANK, ^BSESN) using timestamp-matched near-month FUTIDX volume
+        from Angel One SmartAPI. Spot Open/High/Low/Close are left untouched.
+        """
+        index_spot_set = {"^NSEI", "NIFTY", "^NSEBANK", "BANKNIFTY", "^BSESN", "SENSEX"}
+        if clean_symbol not in index_spot_set or interval not in {"1m", "5m", "15m", "30m", "1h"}:
+            return df
+        if df is None or df.empty or "Volume" not in df.columns:
+            return df
+
+        vol_num = pd.to_numeric(df["Volume"], errors="coerce").fillna(0.0)
+        if (vol_num > 0).any():
+            return df
+
+        try:
+            from core.broker_angelone import get_angelone_broker
+            broker = get_angelone_broker()
+            if not broker.ensure_logged_in():
+                return df
+            fut_meta = broker.resolve_index_future(clean_symbol)
+            if fut_meta is None:
+                return df
+
+            exch, fut_sym, fut_token = fut_meta
+            spot_ist = self._to_ist_naive_index(df.index)
+            min_ts = spot_ist.min()
+            if pd.isna(min_ts):
+                return df
+            from_dt = (min_ts - timedelta(days=1)).strftime("%Y-%m-%d 09:15")
+            to_dt = datetime.now().strftime("%Y-%m-%d %H:%M")
+
+            fut_df = broker.get_historical_candles(exch, fut_token, interval, from_dt, to_dt)
+            if fut_df is None or fut_df.empty or "Volume" not in fut_df.columns:
+                return df
+
+            fut_ist = self._to_ist_naive_index(fut_df.index)
+            fut_vol = pd.to_numeric(fut_df["Volume"], errors="coerce").fillna(0.0)
+            fut_map = pd.Series(fut_vol.values, index=fut_ist)
+            fut_map = fut_map[~fut_map.index.duplicated(keep="last")]
+
+            mapped_vol = pd.Series(spot_ist.map(lambda ts: float(fut_map.get(ts, 0.0))), index=df.index).fillna(0.0)
+            if (mapped_vol > 0).any():
+                out = df.copy()
+                out["Volume"] = mapped_vol.astype(float)
+                logger.info(
+                    "Enriched %s (%s) with %s volume (%d/%d bars)",
+                    clean_symbol, interval, fut_sym, int((mapped_vol > 0).sum()), len(out),
+                )
+                return out
+        except Exception as exc:
+            logger.debug("Index FUTIDX volume enrichment skipped for %s: %s", clean_symbol, exc)
+        return df
 
     def get_multiple_stocks(
         self,

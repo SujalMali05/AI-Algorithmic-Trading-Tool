@@ -171,6 +171,7 @@ export interface AutoTraderConfig {
   fno_exit_profile: 'BOTH' | 'INTRADAY' | 'SWING' | string;
   fno_max_one_per_underlying: boolean;
   enable_index_breadth: boolean;
+  fno_intraday_square_off?: boolean;
 }
 
 export type AutoTraderConfigUpdate = Partial<AutoTraderConfig>;
