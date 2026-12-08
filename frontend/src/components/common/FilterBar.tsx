@@ -93,20 +93,20 @@ export function FilterBar({
   return (
     <div
       className={cn(
-        'rounded-xl border border-[#2d3748] bg-[#1a1f2e] p-4 shadow-md',
+        'rounded-xl border border-border bg-bg-card p-4 shadow-md',
         className
       )}
     >
       <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
-        <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-[#94a3b8]">
-          <Filter className="h-3.5 w-3.5 text-[#4ecdc4]" />
+        <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-text-secondary">
+          <Filter className="h-3.5 w-3.5 text-accent" />
           <span>Filter Trades, Executions & Analytics</span>
         </div>
         {hasActiveFilter && (
           <button
             type="button"
             onClick={onClearFilters}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-[#2d3748] bg-[#111827] px-2.5 py-1 text-xs font-medium text-[#94a3b8] hover:border-[#4ecdc4]/50 hover:text-[#f8fafc] transition-colors cursor-pointer"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-bg-secondary px-2.5 py-1 text-xs font-medium text-text-secondary hover:border-accent/50 hover:text-text-primary transition-colors cursor-pointer"
           >
             <RotateCcw className="h-3 w-3" />
             Clear Filters
@@ -117,14 +117,14 @@ export function FilterBar({
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 xl:grid-cols-5 gap-3">
         {/* Time Period */}
         <div className="flex flex-col gap-1">
-          <label className="text-[11px] font-medium text-[#94a3b8] flex items-center gap-1">
-            <Calendar className="h-3 w-3 text-[#4ecdc4]" />
+          <label className="text-[11px] font-medium text-text-secondary flex items-center gap-1">
+            <Calendar className="h-3 w-3 text-accent" />
             Time Period
           </label>
           <select
             value={period}
             onChange={(e) => onPeriodChange(e.target.value as TimePeriodFilter)}
-            className="h-9 rounded-lg border border-[#2d3748] bg-[#111827] px-3 text-xs text-[#f8fafc] focus:border-[#4ecdc4] focus:outline-none"
+            className="h-9 rounded-lg border border-border bg-bg-secondary px-3 text-xs text-text-primary focus:border-accent focus:outline-none"
           >
             {TIME_PERIOD_OPTIONS.map((opt) => (
               <option key={opt} value={opt}>
@@ -137,11 +137,11 @@ export function FilterBar({
         {/* Trade Event */}
         {eventFilter !== undefined && onEventFilterChange && (
           <div className="flex flex-col gap-1">
-            <label className="text-[11px] font-medium text-[#94a3b8]">Trade Event</label>
+            <label className="text-[11px] font-medium text-text-secondary">Trade Event</label>
             <select
               value={eventFilter}
               onChange={(e) => onEventFilterChange(e.target.value as TradeEventFilter)}
-              className="h-9 rounded-lg border border-[#2d3748] bg-[#111827] px-3 text-xs text-[#f8fafc] focus:border-[#4ecdc4] focus:outline-none"
+              className="h-9 rounded-lg border border-border bg-bg-secondary px-3 text-xs text-text-primary focus:border-accent focus:outline-none"
             >
               {TRADE_EVENT_OPTIONS.map((opt) => (
                 <option key={opt} value={opt}>
@@ -155,11 +155,11 @@ export function FilterBar({
         {/* Segment */}
         {segmentFilter !== undefined && onSegmentFilterChange && (
           <div className="flex flex-col gap-1">
-            <label className="text-[11px] font-medium text-[#94a3b8]">Segment</label>
+            <label className="text-[11px] font-medium text-text-secondary">Segment</label>
             <select
               value={segmentFilter}
               onChange={(e) => onSegmentFilterChange(e.target.value as SegmentFilter)}
-              className="h-9 rounded-lg border border-[#2d3748] bg-[#111827] px-3 text-xs text-[#f8fafc] focus:border-[#4ecdc4] focus:outline-none"
+              className="h-9 rounded-lg border border-border bg-bg-secondary px-3 text-xs text-text-primary focus:border-accent focus:outline-none"
             >
               {SEGMENT_OPTIONS.map((opt) => (
                 <option key={opt} value={opt}>
@@ -173,21 +173,21 @@ export function FilterBar({
         {/* Optional Multi-Select Dropdown */}
         {multiSelectOptions && multiSelectOptions.length > 0 && onMultiSelectChange && (
           <div className="relative flex flex-col gap-1" ref={multiRef}>
-            <label className="text-[11px] font-medium text-[#94a3b8]">{multiSelectLabel}</label>
+            <label className="text-[11px] font-medium text-text-secondary">{multiSelectLabel}</label>
             <button
               type="button"
               onClick={() => setMultiOpen((o) => !o)}
-              className="flex h-9 w-full items-center justify-between rounded-lg border border-[#2d3748] bg-[#111827] px-3 text-xs text-[#f8fafc] hover:border-[#4ecdc4]/50 focus:border-[#4ecdc4] focus:outline-none cursor-pointer"
+              className="flex h-9 w-full items-center justify-between rounded-lg border border-border bg-bg-secondary px-3 text-xs text-text-primary hover:border-accent/50 focus:border-accent focus:outline-none cursor-pointer"
             >
               <span className="truncate">
                 {selectedMultiValues.length === 0
                   ? `All ${multiSelectLabel}`
                   : `${selectedMultiValues.length} selected`}
               </span>
-              <ChevronDown className="h-3.5 w-3.5 text-[#94a3b8] shrink-0" />
+              <ChevronDown className="h-3.5 w-3.5 text-text-secondary shrink-0" />
             </button>
             {multiOpen && (
-              <div className="absolute left-0 top-[62px] z-30 w-full min-w-[180px] rounded-lg border border-[#2d3748] bg-[#111827] p-1.5 shadow-xl">
+              <div className="absolute left-0 top-[62px] z-30 w-full min-w-[180px] rounded-lg border border-border bg-bg-secondary p-1.5 shadow-xl">
                 {multiSelectOptions.map((opt) => {
                   const checked = selectedMultiValues.includes(opt.value);
                   return (
@@ -195,15 +195,15 @@ export function FilterBar({
                       key={opt.value}
                       type="button"
                       onClick={() => toggleMultiOption(opt.value)}
-                      className="flex w-full items-center justify-between rounded-md px-2.5 py-1.5 text-left text-xs text-[#f8fafc] hover:bg-[#242b3d] transition-colors cursor-pointer"
+                      className="flex w-full items-center justify-between rounded-md px-2.5 py-1.5 text-left text-xs text-text-primary hover:bg-bg-hover transition-colors cursor-pointer"
                     >
                       <span>{opt.label}</span>
                       <span
                         className={cn(
                           'flex h-4 w-4 items-center justify-center rounded border',
                           checked
-                            ? 'border-[#00d4aa] bg-[#00d4aa] text-[#0a0e17]'
-                            : 'border-[#2d3748] bg-[#0a0e17]'
+                            ? 'border-profit bg-profit text-on-solid'
+                            : 'border-border bg-bg-primary'
                         )}
                       >
                         {checked && <Check className="h-3 w-3 stroke-[3]" />}
@@ -218,15 +218,15 @@ export function FilterBar({
 
         {/* Symbol Search */}
         <div className="flex flex-col gap-1 sm:col-span-2 lg:col-span-1">
-          <label className="text-[11px] font-medium text-[#94a3b8]">Symbol Search</label>
+          <label className="text-[11px] font-medium text-text-secondary">Symbol Search</label>
           <div className="relative">
-            <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#64748b]" />
+            <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-text-muted" />
             <input
               type="text"
               value={searchQuery}
               onChange={(e) => onSearchChange(e.target.value)}
               placeholder={searchPlaceholder}
-              className="h-9 w-full rounded-lg border border-[#2d3748] bg-[#111827] pl-8 pr-3 text-xs text-[#f8fafc] placeholder-[#64748b] focus:border-[#4ecdc4] focus:outline-none"
+              className="h-9 w-full rounded-lg border border-border bg-bg-secondary pl-8 pr-3 text-xs text-text-primary placeholder-text-muted focus:border-accent focus:outline-none"
             />
           </div>
         </div>
@@ -234,23 +234,23 @@ export function FilterBar({
 
       {/* Custom Date Range Pickers */}
       {period === 'Custom Range' && onCustomStartChange && onCustomEndChange && (
-        <div className="mt-3 grid grid-cols-1 sm:grid-cols-2 gap-3 pt-3 border-t border-[#2d3748]/60">
+        <div className="mt-3 grid grid-cols-1 sm:grid-cols-2 gap-3 pt-3 border-t border-border/60">
           <div className="flex flex-col gap-1">
-            <label className="text-[11px] font-medium text-[#94a3b8]">From Date</label>
+            <label className="text-[11px] font-medium text-text-secondary">From Date</label>
             <input
               type="date"
               value={customStart}
               onChange={(e) => onCustomStartChange(e.target.value)}
-              className="h-9 rounded-lg border border-[#2d3748] bg-[#111827] px-3 text-xs text-[#f8fafc] focus:border-[#4ecdc4] focus:outline-none"
+              className="h-9 rounded-lg border border-border bg-bg-secondary px-3 text-xs text-text-primary focus:border-accent focus:outline-none"
             />
           </div>
           <div className="flex flex-col gap-1">
-            <label className="text-[11px] font-medium text-[#94a3b8]">To Date</label>
+            <label className="text-[11px] font-medium text-text-secondary">To Date</label>
             <input
               type="date"
               value={customEnd}
               onChange={(e) => onCustomEndChange(e.target.value)}
-              className="h-9 rounded-lg border border-[#2d3748] bg-[#111827] px-3 text-xs text-[#f8fafc] focus:border-[#4ecdc4] focus:outline-none"
+              className="h-9 rounded-lg border border-border bg-bg-secondary px-3 text-xs text-text-primary focus:border-accent focus:outline-none"
             />
           </div>
         </div>

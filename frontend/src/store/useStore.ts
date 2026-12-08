@@ -1,4 +1,11 @@
 import { create } from 'zustand';
+import {
+  THEME_STORAGE_KEY,
+  applyThemeToDom,
+  loadSavedTheme,
+  type ThemeMode,
+} from '../lib/theme';
+import { parseTradingEnvId } from '../lib/utils';
 import type {
   BotLogEntry,
   BotStatus,
@@ -7,7 +14,24 @@ import type {
   PortfolioSnapshot,
   Position,
   ToastItem,
+  TradingEnvId,
+  TradingEnvironmentSummary,
 } from '../types/trading';
+
+const ENV_STORAGE_KEY = 'algotrade_active_env_v1';
+
+function loadSavedEnv(): TradingEnvId {
+  try {
+    const urlEnv = parseTradingEnvId(new URLSearchParams(window.location.search).get('env'));
+    if (urlEnv) return urlEnv;
+    const raw = localStorage.getItem(ENV_STORAGE_KEY);
+    const saved = parseTradingEnvId(raw);
+    if (saved) return saved;
+  } catch {
+    // ignore storage/url failures
+  }
+  return 'main';
+}
 
 interface SimStorageState {
   positions: Position[];
@@ -41,6 +65,9 @@ function saveSimState(state: SimStorageState): void {
 }
 
 interface TradingStore {
+  theme: ThemeMode;
+  activeEnv: TradingEnvId;
+  environments: TradingEnvironmentSummary[];
   portfolio: PortfolioSnapshot | null;
   openPositions: Position[];
   closedCount: number;
@@ -49,6 +76,8 @@ interface TradingStore {
   ticks: Record<string, LiveTick>;
   wsConnected: boolean;
   wsReconnecting: boolean;
+  wsPortfolioReceived: boolean;
+  wsPositionsReceived: boolean;
   lastWsUpdate: string | null;
   toasts: ToastItem[];
 
@@ -57,6 +86,10 @@ interface TradingStore {
   simOrders: Order[];
   simCashDelta: number;
 
+  setTheme: (theme: ThemeMode) => void;
+  toggleTheme: () => void;
+  setActiveEnv: (env: TradingEnvId) => void;
+  setEnvironments: (environments: TradingEnvironmentSummary[]) => void;
   setPortfolio: (portfolio: PortfolioSnapshot) => void;
   setPositions: (openPositions: Position[], closedCount: number) => void;
   setBotStatus: (botStatus: BotStatus) => void;
@@ -85,7 +118,15 @@ interface TradingStore {
 
 const initialSim = typeof window !== 'undefined' ? loadSimState() : { positions: [], orders: [], cashDelta: 0 };
 
+const initialTheme: ThemeMode = typeof window !== 'undefined' ? loadSavedTheme() : 'dark';
+if (typeof window !== 'undefined') {
+  applyThemeToDom(initialTheme);
+}
+
 export const useStore = create<TradingStore>((set, get) => ({
+  theme: initialTheme,
+  activeEnv: typeof window !== 'undefined' ? loadSavedEnv() : 'main',
+  environments: [],
   portfolio: null,
   openPositions: [],
   closedCount: 0,
@@ -94,6 +135,8 @@ export const useStore = create<TradingStore>((set, get) => ({
   ticks: {},
   wsConnected: false,
   wsReconnecting: false,
+  wsPortfolioReceived: false,
+  wsPositionsReceived: false,
   lastWsUpdate: null,
   toasts: [],
 
@@ -101,10 +144,48 @@ export const useStore = create<TradingStore>((set, get) => ({
   simOrders: initialSim.orders,
   simCashDelta: initialSim.cashDelta,
 
-  setPortfolio: (portfolio) => set({ portfolio }),
+  setTheme: (theme) => {
+    try {
+      localStorage.setItem(THEME_STORAGE_KEY, theme);
+    } catch {
+      // ignore storage failures
+    }
+    applyThemeToDom(theme);
+    set({ theme });
+  },
+
+  toggleTheme: () => {
+    const next: ThemeMode = get().theme === 'dark' ? 'light' : 'dark';
+    get().setTheme(next);
+  },
+
+  setActiveEnv: (activeEnv) => {
+    if (get().activeEnv === activeEnv) {
+      return;
+    }
+    try {
+      localStorage.setItem(ENV_STORAGE_KEY, activeEnv);
+    } catch {
+      // ignore storage failures
+    }
+    set({
+      activeEnv,
+      portfolio: null,
+      openPositions: [],
+      closedCount: 0,
+      botStatus: null,
+      logs: [],
+      wsPortfolioReceived: false,
+      wsPositionsReceived: false,
+    });
+  },
+
+  setEnvironments: (environments) => set({ environments }),
+
+  setPortfolio: (portfolio) => set({ portfolio, wsPortfolioReceived: true }),
 
   setPositions: (openPositions, closedCount) =>
-    set({ openPositions, closedCount }),
+    set({ openPositions, closedCount, wsPositionsReceived: true }),
 
   setBotStatus: (botStatus) => set({ botStatus }),
 
@@ -113,7 +194,12 @@ export const useStore = create<TradingStore>((set, get) => ({
   setTicks: (ticks) => set({ ticks }),
 
   setWsConnected: (wsConnected, wsReconnecting = false) =>
-    set({ wsConnected, wsReconnecting }),
+    set((state) => ({
+      wsConnected,
+      wsReconnecting,
+      ...(wsConnected ? {} : { wsPortfolioReceived: false, wsPositionsReceived: false }),
+      ...(state.wsConnected === wsConnected ? {} : {}),
+    })),
 
   touchWsUpdate: () => set({ lastWsUpdate: new Date().toISOString() }),
 

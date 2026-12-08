@@ -11,6 +11,7 @@ comprehensive error handling.
 import os
 import json
 import time
+import threading
 import logging
 import re
 from datetime import datetime, timedelta
@@ -29,6 +30,20 @@ if not logger.handlers:
         level=logging.INFO,
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s"
     )
+
+
+# Shared per-key single-flight locks so parallel bot environments reuse fresh cache instead of bursting SmartAPI
+_FETCH_LOCKS_GUARD = threading.Lock()
+_FETCH_KEY_LOCKS: Dict[str, threading.Lock] = {}
+
+
+def _get_fetch_key_lock(key: str) -> threading.Lock:
+    with _FETCH_LOCKS_GUARD:
+        lock = _FETCH_KEY_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _FETCH_KEY_LOCKS[key] = lock
+        return lock
 
 
 class DataFetcher:
@@ -62,6 +77,8 @@ class DataFetcher:
         self.daily_ttl: int = 300             # 5 minutes for daily candles (keeps today's live candle fresh)
         self.intraday_ttl: int = 60           # 1 minute for intraday candles (5m, 15m, 1h)
         self.info_ttl: int = 24 * 3600        # 24 hours for stock company info
+        self._rt_yf_lock = threading.Lock()
+        self._rt_yf_cache: Dict[str, tuple] = {}  # sym -> (ts, quote_dict)
 
     # -------------------------------------------------------------------------
     # Internal Cache Helper Methods
@@ -195,6 +212,18 @@ class DataFetcher:
         if cached_df is not None:
             return cached_df
 
+        key_lock = _get_fetch_key_lock(cache_path)
+        with key_lock:
+            # Double-check after acquiring lock in case a sibling thread just wrote the cache
+            cached_df = self._load_cached_df(cache_path, ttl)
+            if cached_df is not None:
+                return cached_df
+
+            return self._fetch_and_cache_stock_data(clean_symbol, period, interval, cache_path)
+
+    def _fetch_and_cache_stock_data(
+        self, clean_symbol: str, period: str, interval: str, cache_path: str
+    ) -> pd.DataFrame:
         try:
             # Prefer real-time Angel One SmartAPI candles for Indian & MCX symbols when connected
             if interval in {"1m", "5m", "15m", "30m", "1h", "1d"}:
@@ -212,7 +241,8 @@ class DataFetcher:
                             from_dt = (now_dt - timedelta(days=lookback_days)).strftime(f"%Y-%m-%d {start_hhmm}")
                             to_dt = now_dt.strftime("%Y-%m-%d %H:%M")
                             ao_df = broker.get_historical_candles(exch, token, interval, from_dt, to_dt)
-                            if ao_df is not None and not ao_df.empty:
+                            min_required = 2 if period in ("1d", "5d") else 60
+                            if ao_df is not None and not ao_df.empty and len(ao_df) >= min_required:
                                 ao_df.index.name = "Date"
                                 ao_df = self._enrich_index_spot_volume(ao_df, clean_symbol, interval)
                                 ao_df["Returns"] = ao_df["Close"].pct_change()
@@ -222,8 +252,13 @@ class DataFetcher:
                                 self._save_df_to_cache(ao_df, cache_path)
                                 return ao_df
                             if exch == "MCX":
-                                logger.warning("Angel One MCX historical candles empty for %s (%s); skipping USD Yahoo fallback", clean_symbol, resolved[1])
-                                return pd.DataFrame()
+                                logger.warning(
+                                    "Angel One MCX candles unavailable/short (%d rows) for %s (%s); falling back to %s continuous feed.",
+                                    0 if ao_df is None else len(ao_df),
+                                    clean_symbol,
+                                    resolved[1],
+                                    clean_symbol,
+                                )
                 except Exception as ao_err:
                     logger.debug("Angel One candle fallback to yfinance for %s: %s", clean_symbol, ao_err)
 
@@ -535,6 +570,13 @@ class DataFetcher:
             except Exception as ao_err:
                 logger.debug("Angel One LTP fallback to yfinance for %s: %s", clean_symbol, ao_err)
 
+            # Short 20s in-memory cache for yfinance real-time fallback (e.g., ^INDIAVIX)
+            now_mono = time.time()
+            with self._rt_yf_lock:
+                cached_q = self._rt_yf_cache.get(clean_symbol)
+                if cached_q and (now_mono - cached_q[0] < 20.0):
+                    return dict(cached_q[1])
+
             ticker = yf.Ticker(clean_symbol)
             fast_info = getattr(ticker, "fast_info", None)
 
@@ -586,7 +628,7 @@ class DataFetcher:
             change = round(price_val - prev_val, 4)
             change_pct = round((change / prev_val) * 100, 2) if prev_val != 0 else 0.0
 
-            return {
+            result = {
                 "symbol": clean_symbol,
                 "price": price_val,
                 "change": change,
@@ -594,6 +636,9 @@ class DataFetcher:
                 "volume": int(volume) if volume else 0,
                 "timestamp": now_ts
             }
+            with self._rt_yf_lock:
+                self._rt_yf_cache[clean_symbol] = (time.time(), dict(result))
+            return result
 
         except Exception as e:
             logger.error("Error fetching real-time price for %s: %s", clean_symbol, e)

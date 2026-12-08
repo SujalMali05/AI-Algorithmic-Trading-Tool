@@ -9,12 +9,13 @@ Runs a background loop that:
 
 import os
 import json
+import math
 import time
 import threading
 import logging
 from datetime import datetime, time as dt_time
 from dataclasses import dataclass, asdict, field
-from typing import List, Dict, Optional
+from typing import List, Dict, Optional, Tuple
 import pytz
 
 from config.settings import (
@@ -37,6 +38,67 @@ IST = pytz.timezone("Asia/Kolkata")
 LOG_FILE = os.path.join(DATA_DIR, "autotrader_logs.json")
 CONFIG_FILE = os.path.join(DATA_DIR, "autotrader_config.json")
 LOCK_FILE = os.path.join(DATA_DIR, "autotrader.lock")
+
+TRADING_ENVIRONMENTS: Dict[str, Dict] = {
+    "main": {
+        "id": "main",
+        "label": "Main (Active)",
+        "short_label": "Main ₹10L",
+        "capital": float(PAPER_TRADING_CAPITAL),
+        "db_path": os.path.join(DATA_DIR, "algotrade.db"),
+        "config_file": CONFIG_FILE,
+        "log_file": LOG_FILE,
+        "lock_file": LOCK_FILE,
+        "default_lots": 1,
+    },
+    "10k": {
+        "id": "10k",
+        "label": "Test ₹10,000",
+        "short_label": "₹10K Test",
+        "capital": 10000.0,
+        "db_path": os.path.join(DATA_DIR, "algotrade_10k.db"),
+        "config_file": os.path.join(DATA_DIR, "autotrader_config_10k.json"),
+        "log_file": os.path.join(DATA_DIR, "autotrader_logs_10k.json"),
+        "lock_file": os.path.join(DATA_DIR, "autotrader_10k.lock"),
+        "default_lots": 1,
+    },
+    "20k": {
+        "id": "20k",
+        "label": "Test ₹20,000",
+        "short_label": "₹20K Test",
+        "capital": 20000.0,
+        "db_path": os.path.join(DATA_DIR, "algotrade_20k.db"),
+        "config_file": os.path.join(DATA_DIR, "autotrader_config_20k.json"),
+        "log_file": os.path.join(DATA_DIR, "autotrader_logs_20k.json"),
+        "lock_file": os.path.join(DATA_DIR, "autotrader_20k.lock"),
+        "default_lots": 1,
+    },
+    "30k": {
+        "id": "30k",
+        "label": "Test ₹30,000",
+        "short_label": "₹30K Test",
+        "capital": 30000.0,
+        "db_path": os.path.join(DATA_DIR, "algotrade_30k.db"),
+        "config_file": os.path.join(DATA_DIR, "autotrader_config_30k.json"),
+        "log_file": os.path.join(DATA_DIR, "autotrader_logs_30k.json"),
+        "lock_file": os.path.join(DATA_DIR, "autotrader_30k.lock"),
+        "default_lots": 1,
+    },
+}
+
+
+def get_trading_env_spec(env_id: Optional[str] = None) -> Dict:
+    """Resolve environment key ('main', '10k', '20k', '30k') cleanly with fallback to 'main'."""
+    key = str(env_id or "main").strip().lower()
+    return dict(TRADING_ENVIRONMENTS.get(key, TRADING_ENVIRONMENTS["main"]))
+
+
+# Module-level shared caches across concurrent environments (main / 10k / 20k / 30k)
+# so identical indicator/confluence/sentiment work is computed once per candle/window.
+_SHARED_CACHE_LOCK = threading.Lock()
+_SHARED_MACRO_NEWS_CACHE: Dict[str, tuple] = {}
+_SHARED_FNO_ANALYSIS_CACHE: Dict[tuple, tuple] = {}
+_SHARED_BREADTH_HISTORY: Dict[str, List[tuple]] = {}  # index_symbol -> [(session_date_str, ts, weighted_score)]
 
 
 def _is_pid_running(pid: int) -> bool:
@@ -92,6 +154,7 @@ class AutoTraderConfig:
     fno_max_one_per_underlying: bool = True  # Limit 1 active F&O contract per underlying (no overlapping strikes)
     enable_index_breadth: bool = True  # Weighted constituent breadth boost + fakeout filter for NIFTY/BANKNIFTY/SENSEX
     fno_intraday_square_off: bool = True  # Auto square-off NIFTY/BANKNIFTY/SENSEX at 3:25 PM & Commodities at 11:25 PM IST
+    max_trade_capital_pct: float = 50.0   # Max % of total equity allocated to any single new trade (prevents small-account blowups)
 
     def is_category_active(self, category: str) -> bool:
         """Return True only if the given category checkbox is ticked."""
@@ -107,15 +170,30 @@ class AutoTrader:
     Thread-safe singleton-friendly controller for Streamlit & headless execution.
     """
 
-    def __init__(self, config: AutoTraderConfig = None):
+    def __init__(
+        self,
+        config: AutoTraderConfig = None,
+        env_id: str = "main",
+        fetcher: Optional[DataFetcher] = None,
+    ):
         os.makedirs(DATA_DIR, exist_ok=True)
+        self.env_spec = get_trading_env_spec(env_id)
+        self.env_id: str = self.env_spec["id"]
+        self._config_file: str = self.env_spec["config_file"]
+        self._log_file: str = self.env_spec["log_file"]
+        self._lock_file: str = self.env_spec["lock_file"]
+        self._initial_capital: float = float(self.env_spec["capital"])
+
         self.config = config if config is not None else self._load_config()
-        self.fetcher = DataFetcher()
-        self.confluence = ConfluenceEngine(capital=PAPER_TRADING_CAPITAL)
+        self.fetcher = fetcher if fetcher is not None else DataFetcher()
+        self.confluence = ConfluenceEngine(capital=self._initial_capital)
         self.regime_detector = RegimeDetector()
         self.fno_engine = FnOEngine()
-        self.paper_trader = PaperTrader(initial_capital=PAPER_TRADING_CAPITAL)
-        self.risk_manager = RiskManager(capital=PAPER_TRADING_CAPITAL)
+        self.paper_trader = PaperTrader(
+            db_path=self.env_spec["db_path"],
+            initial_capital=self._initial_capital,
+        )
+        self.risk_manager = RiskManager(capital=self._initial_capital)
         self.sentiment = SentimentAnalyzer()
         self.breadth_engine = IndexBreadthEngine(self.fetcher)
 
@@ -129,44 +207,72 @@ class AutoTrader:
         self._daily_date = datetime.now(IST).date()
         self._symbol_cooldown: Dict[str, float] = {}  # symbol -> unlock timestamp
         self._reversal_streak: Dict[int, int] = {}    # pos_id -> consecutive opposite high-score cycles
+        self._dead_breadth_streak: Dict[int, int] = {}  # pos_id -> consecutive opposing breadth cycles for old losers
+        self._dir_loss_cache: Dict[str, tuple] = {}   # f"{base}:{dir}" -> (date_str, ts, count)
         self._macro_news_cache: Dict[str, tuple] = {}
         self._symbol_sentiment_cache: Dict[str, tuple] = {}
+        self._cash_skip_log_ts: Dict[str, float] = {}
+        self._last_ws_retry_ts: float = 0.0
+        self._entry_window_log_ts: Dict[str, float] = {}
 
         self._logs: List[Dict] = self._load_logs()
 
     @staticmethod
-    def _load_config() -> AutoTraderConfig:
-        if os.path.exists(CONFIG_FILE):
+    def _parse_config_file(path: str) -> Optional[AutoTraderConfig]:
+        if not os.path.exists(path):
+            return None
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+            if isinstance(raw, dict):
+                valid_keys = {k: v for k, v in raw.items() if k in AutoTraderConfig.__dataclass_fields__}
+                if "active_categories" not in valid_keys:
+                    saved_mode = valid_keys.get("mode", "ALL")
+                    valid_keys["active_categories"] = (
+                        list(ALL_TRADING_CATEGORIES)
+                        if saved_mode == "ALL"
+                        else ([saved_mode] if saved_mode in ALL_TRADING_CATEGORIES else [])
+                    )
+                return AutoTraderConfig(**valid_keys)
+        except Exception as e:
+            logger.warning(f"Failed loading AutoTraderConfig ({path}): {e}")
+        return None
+
+    def _load_config(self) -> AutoTraderConfig:
+        loaded = self._parse_config_file(self._config_file)
+        if loaded is not None:
+            return loaded
+
+        # First-time initialization for isolated small-capital test environments:
+        # mirror active market selections from main config, enforcing 1 lot & 1x cash sizing.
+        if self.env_id != "main":
+            base_cfg = self._parse_config_file(CONFIG_FILE) or AutoTraderConfig()
+            cfg_dict = asdict(base_cfg)
+            cfg_dict["lots_per_fno_trade"] = int(self.env_spec.get("default_lots", 1))
+            cfg_dict["mis_leverage"] = 1
+            cfg_dict["max_trade_capital_pct"] = 100.0
+            seeded = AutoTraderConfig(**cfg_dict)
             try:
-                with open(CONFIG_FILE, "r", encoding="utf-8") as f:
-                    raw = json.load(f)
-                if isinstance(raw, dict):
-                    valid_keys = {k: v for k, v in raw.items() if k in AutoTraderConfig.__dataclass_fields__}
-                    if "active_categories" not in valid_keys:
-                        saved_mode = valid_keys.get("mode", "ALL")
-                        valid_keys["active_categories"] = (
-                            list(ALL_TRADING_CATEGORIES)
-                            if saved_mode == "ALL"
-                            else ([saved_mode] if saved_mode in ALL_TRADING_CATEGORIES else [])
-                        )
-                    return AutoTraderConfig(**valid_keys)
-            except Exception as e:
-                logger.warning(f"Failed loading saved AutoTraderConfig: {e}")
+                with open(self._config_file, "w", encoding="utf-8") as f:
+                    json.dump(asdict(seeded), f, indent=2)
+            except Exception:
+                pass
+            return seeded
         return AutoTraderConfig()
 
     def save_config(self, new_config: AutoTraderConfig):
         self.config = new_config
         try:
-            with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+            with open(self._config_file, "w", encoding="utf-8") as f:
                 json.dump(asdict(new_config), f, indent=2)
             self._add_log("INFO", f"Saved configuration permanently ({new_config.mode}, Grade {new_config.min_grade}, {new_config.timeframe}, {new_config.interval_seconds}s).")
         except Exception as e:
             logger.error(f"Failed saving AutoTraderConfig: {e}")
 
     def _load_logs(self) -> List[Dict]:
-        if os.path.exists(LOG_FILE):
+        if os.path.exists(self._log_file):
             try:
-                with open(LOG_FILE, "r", encoding="utf-8") as f:
+                with open(self._log_file, "r", encoding="utf-8") as f:
                     data = json.load(f)
                     if isinstance(data, list):
                         return data[-200:]
@@ -176,7 +282,7 @@ class AutoTrader:
 
     def _save_logs(self):
         try:
-            with open(LOG_FILE, "w", encoding="utf-8") as f:
+            with open(self._log_file, "w", encoding="utf-8") as f:
                 json.dump(self._logs[-200:], f, indent=2)
         except Exception:
             pass
@@ -191,7 +297,7 @@ class AutoTrader:
             self._logs.append(entry)
             self._logs = self._logs[-200:]
             self._save_logs()
-        logger.info(f"[AutoTrader:{level}] {message}")
+        logger.info(f"[AutoTrader:{self.env_id}:{level}] {message}")
 
     def get_logs(self, limit: int = 50) -> List[Dict]:
         with self._lock:
@@ -247,9 +353,9 @@ class AutoTrader:
     def _acquire_process_lock(self) -> bool:
         """Ensure only ONE AutoTrader loop can run across all Python UI servers (FastAPI/Streamlit)."""
         my_pid = os.getpid()
-        if os.path.exists(LOCK_FILE):
+        if os.path.exists(self._lock_file):
             try:
-                with open(LOCK_FILE, "r", encoding="utf-8") as f:
+                with open(self._lock_file, "r", encoding="utf-8") as f:
                     raw = f.read().strip()
                 holder_pid = int(raw) if raw else 0
                 if holder_pid and holder_pid != my_pid and _is_pid_running(holder_pid):
@@ -257,7 +363,7 @@ class AutoTrader:
             except Exception:
                 pass
         try:
-            with open(LOCK_FILE, "w", encoding="utf-8") as f:
+            with open(self._lock_file, "w", encoding="utf-8") as f:
                 f.write(str(my_pid))
         except Exception:
             pass
@@ -266,11 +372,11 @@ class AutoTrader:
     def _release_process_lock(self):
         my_pid = os.getpid()
         try:
-            if os.path.exists(LOCK_FILE):
-                with open(LOCK_FILE, "r", encoding="utf-8") as f:
+            if os.path.exists(self._lock_file):
+                with open(self._lock_file, "r", encoding="utf-8") as f:
                     raw = f.read().strip()
                 if not raw or int(raw) == my_pid:
-                    os.remove(LOCK_FILE)
+                    os.remove(self._lock_file)
         except Exception:
             pass
 
@@ -280,22 +386,45 @@ class AutoTrader:
         m = re.search(r"Expiry[:\s]+([0-9]{1,2}-[A-Za-z]{3}-[0-9]{4})", str(notes or ""), re.IGNORECASE)
         return m.group(1).strip() if m else None
 
-    def _ensure_live_socket_stream(self) -> None:
+    def _ensure_live_socket_stream(self, force: bool = False) -> None:
         """Ensure Angel One SmartWebSocketV2 is connected & streaming open position tokens (Paper Mode data only)."""
         try:
             from core.broker_angelone import get_angelone_broker
             brk = get_angelone_broker()
             if not brk.has_credentials():
                 return
+            now_ts = time.time()
+            ws_live = bool(getattr(brk, "_ws_connected", False))
+            if not ws_live and not force and (now_ts - self._last_ws_retry_ts < 60.0):
+                return
+            if not ws_live:
+                self._last_ws_retry_ts = now_ts
             extra = []
             for pos in self.paper_trader.get_open_positions():
                 extra.append((pos.symbol, self._extract_expiry(pos.notes)))
             ok, msg = brk.start_default_stream(extra_symbols=extra)
-            if ok and not getattr(self, "_ws_boot_logged", False):
+            if ok and (not ws_live or not getattr(self, "_ws_boot_logged", False)):
                 self._ws_boot_logged = True
                 self._add_log("INFO", f"📡 Live Exchange Socket: {msg}")
         except Exception as exc:
             logger.debug("Live socket stream setup skipped: %s", exc)
+
+    def _get_trade_budget(self, open_positions: Optional[List] = None) -> float:
+        """
+        Compute maximum single-trade capital allowed:
+        - When max_trade_capital_pct >= 100: uncapped — allow full available cash (minus ~0.5% brokerage/fee buffer).
+        - Otherwise: min(90% free cash, max_trade_capital_pct % of total equity).
+        """
+        cash = max(0.0, float(self.paper_trader.cash))
+        pct = min(max(float(getattr(self.config, "max_trade_capital_pct", 50.0) or 50.0), 10.0), 100.0)
+        if pct >= 100.0:
+            return cash * 0.995
+        available_cash = cash * 0.90
+        pos_list = open_positions if open_positions is not None else self.paper_trader.get_open_positions()
+        open_mkt = sum(max(0.0, float(p.quantity) * float(p.current_price)) for p in pos_list)
+        total_equity = max(cash + open_mkt, float(self._initial_capital) * 0.25)
+        cap_budget = total_equity * (pct / 100.0)
+        return min(available_cash, cap_budget)
 
     def _sl_cooldown_seconds(self) -> int:
         """Timeframe-aware post-close cooldown: 10 min on 5m, 15 min on 15m, 30 min on 1h/1d."""
@@ -326,17 +455,109 @@ class AutoTrader:
         now_ts = time.time()
         self._symbol_cooldown[symbol] = now_ts + cd_secs
         r_low = str(reason or "").lower()
-        if "stop" in r_low or "reversal" in r_low:
+        if "stop" in r_low or "reversal" in r_low or "dead_trade" in r_low:
             parts = symbol.split()
             base_sym = parts[0] if (len(parts) == 3 and parts[2] in ("CE", "PE") and parts[0] in ALL_FNO_SPECS) else symbol
             bias = self._infer_directional_bias(symbol, side)
             self._symbol_cooldown[f"{base_sym}:{bias}"] = now_ts + cd_secs
+            self._dir_loss_cache.pop(f"{base_sym}:{bias}", None)
 
     def _is_in_cooldown(self, key: str, confluence_score: Optional[int] = None) -> bool:
-        """Return True if key is cooling down (Grade A/A+ >= 10/15 bypasses cooldown)."""
-        if confluence_score is not None and confluence_score >= 10:
+        """Return True if key is cooling down (only exceptional Grade A+ >= 12/15 bypasses cooldown)."""
+        if confluence_score is not None and confluence_score >= 12:
             return False
         return time.time() < self._symbol_cooldown.get(key, 0.0)
+
+    def _get_today_directional_sl_losses(self, base_sym: str, direction: str) -> int:
+        """Count today's real SL/Guardian red losses for (underlying, direction); wins & BE slips excluded."""
+        today_str = datetime.now(IST).strftime("%Y-%m-%d")
+        cache_key = f"{base_sym}:{direction}"
+        now_ts = time.time()
+        cached = self._dir_loss_cache.get(cache_key)
+        if cached and cached[0] == today_str and (now_ts - cached[1] < 10.0):
+            return int(cached[2])
+
+        count = 0
+        try:
+            with self.paper_trader._get_connection() as conn:
+                rows = conn.execute(
+                    "SELECT symbol, side, entry_price, quantity, realized_pnl, notes "
+                    "FROM positions WHERE status != 'OPEN' AND exit_time LIKE ? AND realized_pnl < 0 "
+                    "AND (symbol = ? OR symbol LIKE ?)",
+                    (f"{today_str}%", base_sym, f"{base_sym} %"),
+                ).fetchall()
+            for row in rows:
+                if self._infer_directional_bias(row["symbol"], row["side"]) != direction:
+                    continue
+                notes_up = str(row["notes"] or "").upper()
+                is_risk_exit = any(
+                    tok in notes_up
+                    for tok in ("STOP LOSS", "STOP-LOSS", "REVERSAL_GUARDIAN", "NEWS_REVERSAL", "DEAD_TRADE")
+                )
+                if not is_risk_exit:
+                    continue
+                cap = float(row["entry_price"] or 0.0) * float(row["quantity"] or 0.0)
+                loss_pct = (float(row["realized_pnl"] or 0.0) / cap * 100.0) if cap > 0 else -100.0
+                # Ignore tiny < 3% commission slips on BREAKEVEN_LOCKED exits
+                if "[BREAKEVEN_LOCKED]" in notes_up and loss_pct > -3.0:
+                    continue
+                count += 1
+        except Exception as e:
+            logger.debug("Directional loss count error (%s %s): %s", base_sym, direction, e)
+
+        self._dir_loss_cache[cache_key] = (today_str, now_ts, count)
+        return count
+
+    def _apply_stepped_profit_trailing(self, pos, source_tag: str = "") -> bool:
+        """
+        Step SL upward as unrealized profit grows without prematurely exiting runner lots:
+        +15% -> +0.5% (BE Lock), +20% -> +8.0%, +28% -> +16.0%.
+        """
+        if getattr(pos, "entry_price", 0.0) <= 0:
+            return False
+        pct = float(getattr(pos, "unrealized_pnl_pct", 0.0) or 0.0)
+        if pct < 15.0:
+            return False
+
+        tiers = (
+            (28.0, 0.16, "[PROFIT_LOCKED]"),
+            (20.0, 0.08, "[PROFIT_LOCKED]"),
+            (15.0, 0.005, "[BREAKEVEN_LOCKED]"),
+        )
+        lock_frac = 0.005
+        tag = "[BREAKEVEN_LOCKED]"
+        for min_pct, frac, tier_tag in tiers:
+            if pct >= min_pct:
+                lock_frac = frac
+                tag = tier_tag
+                break
+
+        raw_sl = pos.entry_price * (1.0 + lock_frac) if pos.side == "LONG" else pos.entry_price * (1.0 - lock_frac)
+        new_sl = self.paper_trader._round_tick(raw_sl, pos.symbol)
+        needs_lock = (
+            (pos.side == "LONG" and pos.stop_loss < new_sl)
+            or (pos.side == "SHORT" and (pos.stop_loss <= 0 or pos.stop_loss > new_sl))
+        )
+        if not needs_lock:
+            return False
+
+        notes_str = str(getattr(pos, "notes", "") or "")
+        suffix_parts = []
+        if "[BREAKEVEN_LOCKED]" not in notes_str:
+            suffix_parts.append("[BREAKEVEN_LOCKED]")
+        if tag != "[BREAKEVEN_LOCKED]" and tag not in notes_str:
+            suffix_parts.append(tag)
+        note_suffix = " | ".join(suffix_parts)
+
+        self.paper_trader.update_stop_loss(pos.id, new_sl, note_suffix=note_suffix)
+        pos.stop_loss = new_sl
+        prefix = f"{source_tag} " if source_tag else ""
+        tier_label = "BREAKEVEN LOCKED" if lock_frac < 0.02 else f"PROFIT TRAILED (+{lock_frac * 100:.0f}%)"
+        self._add_log(
+            "TRADE",
+            f"🛡️ {prefix}{tier_label} {pos.symbol}: SL moved to ₹{new_sl:,.2f} (+{pct:.1f}% live)",
+        )
+        return True
 
     def _monitor_live_ticks_fast(self) -> int:
         """
@@ -433,22 +654,11 @@ class AutoTrader:
                 f"⚡ SOCKET AUTO-CLOSED {closed_sym} ({reason_txt}): P&L ₹{ev.get('pnl', 0):,.2f}",
             )
 
-        # Real-time +15% Breakeven Lock check
+        # Real-time stepped profit trailing (+15% -> +0.5%, +20% -> +8%, +28% -> +16%)
         if getattr(self.config, "enable_reversal_guardian", True):
             for pos in self.paper_trader.get_open_positions():
-                if pos.symbol in fast_prices and pos.unrealized_pnl_pct >= 15.0 and pos.entry_price > 0:
-                    raw_be = pos.entry_price * 1.005 if pos.side == "LONG" else pos.entry_price * 0.995
-                    be_sl = self.paper_trader._round_tick(raw_be, pos.symbol)
-                    needs_lock = (
-                        (pos.side == "LONG" and pos.stop_loss < be_sl)
-                        or (pos.side == "SHORT" and pos.stop_loss > be_sl)
-                    )
-                    if needs_lock:
-                        self.paper_trader.update_stop_loss(pos.id, be_sl, note_suffix="[BREAKEVEN_LOCKED]")
-                        self._add_log(
-                            "TRADE",
-                            f"🛡️ SOCKET BREAKEVEN LOCKED {pos.symbol}: SL moved to ₹{be_sl:,.2f} (+{pos.unrealized_pnl_pct:.1f}% profit)",
-                        )
+                if pos.symbol in fast_prices:
+                    self._apply_stepped_profit_trailing(pos, source_tag="SOCKET")
         return len(closed_events)
 
     def start(self):
@@ -476,7 +686,13 @@ class AutoTrader:
 
     def _run_loop(self):
         try:
-            self._ensure_live_socket_stream()
+            self._ensure_live_socket_stream(force=True)
+            # Stagger secondary environments cleanly so bots reuse warmed caches & avoid SmartAPI bursts
+            initial_stagger = {"10k": 3, "20k": 6, "30k": 9}.get(self.env_id, 0)
+            for _ in range(initial_stagger):
+                if not self._running:
+                    return
+                time.sleep(1)
             while self._running:
                 try:
                     self.run_cycle()
@@ -543,12 +759,40 @@ class AutoTrader:
         windows = self._get_square_off_windows()
         closed_count += self._run_scheduled_square_offs()
 
-        skip_new_equity = getattr(self.config, "mis_intraday_mode", True) and windows["equity"]
-        skip_new_index_fno = getattr(self.config, "fno_intraday_square_off", True) and windows["index_fno"]
-        skip_new_commodity = getattr(self.config, "fno_intraday_square_off", True) and windows["commodity"]
+        now_ist = datetime.now(IST)
+        t_ist = now_ist.time()
+        is_weekday = now_ist.weekday() < 5
+        enforce_windows = is_weekday and not getattr(self.config, "demo_24_7", False)
+
+        # New entry guards (monitoring & square-offs continue normally):
+        # - Equity & Index F&O: skip 09:15-09:29 opening chop and >= 15:10 ahead of 15:15/15:25 sq-off
+        # - MCX Commodities: stop new entries >= 23:00 ahead of 23:25 sq-off
+        eq_idx_opening_guard = enforce_windows and (dt_time(9, 15) <= t_ist < dt_time(9, 30))
+        eq_idx_late_cutoff = enforce_windows and (t_ist >= dt_time(15, 10))
+        mcx_late_cutoff = enforce_windows and (t_ist >= dt_time(23, 0))
+
+        skip_new_equity = (getattr(self.config, "mis_intraday_mode", True) and windows["equity"]) or eq_idx_opening_guard or eq_idx_late_cutoff
+        skip_new_index_fno = (getattr(self.config, "fno_intraday_square_off", True) and windows["index_fno"]) or eq_idx_opening_guard or eq_idx_late_cutoff
+        skip_new_commodity = (getattr(self.config, "fno_intraday_square_off", True) and windows["commodity"]) or mcx_late_cutoff
+
+        now_log_ts = time.time()
+        if allow_equity_and_index and eq_idx_opening_guard:
+            if now_log_ts - self._entry_window_log_ts.get("open_guard", 0.0) >= 600:
+                self._entry_window_log_ts["open_guard"] = now_log_ts
+                self._add_log("INFO", "Opening Range Guard (09:15–09:30 IST): Pausing new Index F&O & Equity entries.")
+        elif allow_equity_and_index and eq_idx_late_cutoff and not windows["index_fno"]:
+            if now_log_ts - self._entry_window_log_ts.get("eq_idx_cutoff", 0.0) >= 600:
+                self._entry_window_log_ts["eq_idx_cutoff"] = now_log_ts
+                self._add_log("INFO", "Late Entry Cutoff (>= 15:10 IST): Pausing new Index F&O & Equity entries before square-off.")
+        if allow_commodity and mcx_late_cutoff and not windows["commodity"]:
+            if now_log_ts - self._entry_window_log_ts.get("mcx_cutoff", 0.0) >= 600:
+                self._entry_window_log_ts["mcx_cutoff"] = now_log_ts
+                self._add_log("INFO", "MCX Entry Cutoff (>= 23:00 IST): Pausing new Commodity entries before 23:25 square-off.")
 
         # 2. Check Risk Limits & Max Positions
         open_positions = self.paper_trader.get_open_positions()
+        # Keep Angel One SmartWebSocketV2 alive & subscribed for 2s SL/Target protection
+        self._ensure_live_socket_stream()
         if len(open_positions) >= self.config.max_open_positions:
             self._add_log("INFO", f"Max open positions reached ({len(open_positions)}/{self.config.max_open_positions}). Skipping new entries.")
             return {"status": "MAX_POSITIONS", "trades_placed": 0, "closed": closed_count}
@@ -645,21 +889,38 @@ class AutoTrader:
 
                 if new_px is None or new_px <= 0:
                     if idx not in oc_cache:
-                        oc_cache[idx] = self.fno_engine.get_option_chain(idx)
+                        oc_cache[idx] = self.fno_engine.get_option_chain(idx, force_refresh=True)
                     oc_obj = oc_cache[idx]
                     if oc_obj.spot_price <= 0 or oc_obj.chain_df.empty:
                         continue
                     df_c = oc_obj.chain_df
                     match = df_c[df_c["Strike"] == float(strike_str)]
-                    if not match.empty:
+                    live_col = f"{opt_type}_Live"
+                    has_live_flag = live_col in df_c.columns
+                    if not match.empty and (not has_live_flag or bool(match.iloc[0][live_col])):
                         new_px = float(match.iloc[0][f"{opt_type}_LTP"])
-                    else:
-                        # Deep ITM/OTM strike outside ±12 table: compute live price directly
+                    elif is_comm:
+                        # Never price/close live MCX commodity positions using Black-Scholes fallback
+                        continue
+                    elif not getattr(self.config, "demo_24_7", False):
+                        try:
+                            from core.broker_angelone import AngelOneBroker
+                            if AngelOneBroker.has_credentials():
+                                continue
+                        except Exception:
+                            pass
                         iv_val = ALL_FNO_SPECS[idx].get("base_iv", max(oc_obj.india_vix, 10.0)) / 100.0
                         g = calculate_option_greeks(
                             oc_obj.spot_price, float(strike_str), oc_obj.days_to_expiry, iv_val, option_type=opt_type
                         )
-                        new_px = float(g["price"])
+                        new_px = self.paper_trader._round_tick(float(g["price"]), sym)
+                    else:
+                        # Deep ITM/OTM strike in offline demo mode: compute tick-rounded BS price
+                        iv_val = ALL_FNO_SPECS[idx].get("base_iv", max(oc_obj.india_vix, 10.0)) / 100.0
+                        g = calculate_option_greeks(
+                            oc_obj.spot_price, float(strike_str), oc_obj.days_to_expiry, iv_val, option_type=opt_type
+                        )
+                        new_px = self.paper_trader._round_tick(float(g["price"]), sym)
 
                 # Circuit-breaker: reject >60% single-cycle glitch ticks
                 if pos.current_price > 0 and (new_px < pos.current_price * 0.40 or new_px > pos.current_price * 2.50):
@@ -690,15 +951,21 @@ class AutoTrader:
         return len(closed_events)
 
     def _get_macro_news_sentiment(self, market: str = "india") -> dict:
-        """Fetch market-aligned macro mood ('india' or 'global') every 5 minutes without spamming RSS feeds."""
+        """Fetch market-aligned macro mood ('india' or 'global') every 5 minutes, shared across envs."""
         mkt_key = str(market or "india").strip().lower()
         now_ts = time.time()
-        cached_ts, cached_val = self._macro_news_cache.get(mkt_key, (0.0, {"score": 0.0, "mood": "NEUTRAL"}))
-        if now_ts - cached_ts < 300:
-            return cached_val
+        with _SHARED_CACHE_LOCK:
+            cached_ts, cached_val = _SHARED_MACRO_NEWS_CACHE.get(
+                mkt_key, (0.0, {"score": 0.0, "mood": "NEUTRAL"})
+            )
+            if now_ts - cached_ts < 300:
+                self._macro_news_cache[mkt_key] = (cached_ts, cached_val)
+                return cached_val
         try:
             mood = self.sentiment.get_market_mood(mkt_key)
             if isinstance(mood, dict):
+                with _SHARED_CACHE_LOCK:
+                    _SHARED_MACRO_NEWS_CACHE[mkt_key] = (now_ts, mood)
                 self._macro_news_cache[mkt_key] = (now_ts, mood)
                 return mood
         except Exception:
@@ -759,20 +1026,19 @@ class AutoTrader:
                 pos_bias = "LONG" if pos.side == "LONG" else "SHORT"
                 underlying_yf = pos.symbol
 
-            # Layer 1: Breakeven Lock at >= +15% unrealized P&L (Entry + 0.5% to cover brokerage)
-            if pos.unrealized_pnl_pct >= 15.0 and pos.entry_price > 0:
-                raw_be = pos.entry_price * 1.005 if pos.side == "LONG" else pos.entry_price * 0.995
-                be_sl = self.paper_trader._round_tick(raw_be, pos.symbol)
-                needs_lock = (
-                    (pos.side == "LONG" and pos.stop_loss < be_sl)
-                    or (pos.side == "SHORT" and pos.stop_loss > be_sl)
-                )
-                if needs_lock:
-                    self.paper_trader.update_stop_loss(pos.id, be_sl, note_suffix="[BREAKEVEN_LOCKED]")
-                    self._add_log(
-                        "TRADE",
-                        f"🛡️ BREAKEVEN LOCKED {pos.symbol}: SL moved to ₹{be_sl:,.2f} (+{pos.unrealized_pnl_pct:.1f}% profit)",
-                    )
+            # Layer 1: Stepped Profit Trailing (+15% -> +0.5%, +20% -> +8%, +28% -> +16%)
+            self._apply_stepped_profit_trailing(pos)
+
+            # Layer 3 Dead-Trade / Slow-Bleed Guard check helper variables:
+            age_minutes = 0.0
+            try:
+                if getattr(pos, "entry_time", ""):
+                    ent_dt = datetime.strptime(str(pos.entry_time)[:19], "%Y-%m-%d %H:%M:%S")
+                    now_naive = datetime.now(IST).replace(tzinfo=None)
+                    age_minutes = max(0.0, (now_naive - ent_dt).total_seconds() / 60.0)
+            except Exception:
+                age_minutes = 0.0
+            is_stale_loser = age_minutes >= 90.0 and float(getattr(pos, "unrealized_pnl_pct", 0.0) or 0.0) < 0.0
 
             pos_mkt = "global" if (is_fno and idx in COMMODITY_SPECS) else "india"
             macro = self._get_macro_news_sentiment(pos_mkt)
@@ -802,16 +1068,45 @@ class AutoTrader:
             is_opposite = dec.direction == opposite_dir
             news_against = (pos_bias == "LONG" and macro_score <= -0.55) or (pos_bias == "SHORT" and macro_score >= 0.55)
 
-            if is_opposite and dec.confluence_score >= 9:
+            min_opp_score = 7 if is_stale_loser else 9
+            if is_opposite and dec.confluence_score >= min_opp_score:
                 self._reversal_streak[pos.id] = self._reversal_streak.get(pos.id, 0) + 1
             else:
                 self._reversal_streak[pos.id] = 0
+
+            # Layer 3b: Old losing Index option whose constituent Breadth turned actively bearish/bullish against it
+            breadth_against_msg = ""
+            if (
+                is_stale_loser
+                and is_fno
+                and pos.unrealized_pnl_pct <= -2.0
+                and getattr(self.config, "enable_index_breadth", True)
+                and IndexBreadthEngine.is_supported(idx)
+            ):
+                b_res = self.breadth_engine.analyze(idx, interval=getattr(self.config, "timeframe", "15m"))
+                b_val = float(b_res.weighted_score) if b_res is not None else 0.0
+                if b_res is not None and (
+                    (pos_bias == "LONG" and b_val <= -15.0) or (pos_bias == "SHORT" and b_val >= 15.0)
+                ):
+                    self._dead_breadth_streak[pos.id] = self._dead_breadth_streak.get(pos.id, 0) + 1
+                    if self._dead_breadth_streak[pos.id] >= 2:
+                        breadth_against_msg = (
+                            f"[REVERSAL_GUARDIAN] [DEAD_TRADE] Open {int(age_minutes)}m ({pos.unrealized_pnl_pct:.1f}%) "
+                            f"+ Breadth flipped ({b_val:+.0f}%)"
+                        )
+                else:
+                    self._dead_breadth_streak[pos.id] = 0
+            else:
+                self._dead_breadth_streak[pos.id] = 0
 
             trigger_reason = ""
             if news_against and is_opposite and dec.confluence_score >= 7:
                 trigger_reason = f"[NEWS_REVERSAL] News ({macro_score:+.2f}) + {opposite_dir} Confluence {dec.confluence_score}/15"
             elif self._reversal_streak.get(pos.id, 0) >= 2:
-                trigger_reason = f"[REVERSAL_GUARDIAN] Confirmed {opposite_dir} Confluence {dec.confluence_score}/15 (2 cycles)"
+                tag_lbl = "[REVERSAL_GUARDIAN] [DEAD_TRADE]" if (is_stale_loser and dec.confluence_score < 9) else "[REVERSAL_GUARDIAN]"
+                trigger_reason = f"{tag_lbl} Confirmed {opposite_dir} Confluence {dec.confluence_score}/15 (2 cycles)"
+            elif breadth_against_msg:
+                trigger_reason = breadth_against_msg
 
             if trigger_reason:
                 exit_px = pos.current_price if pos.current_price > 0 else pos.entry_price
@@ -820,6 +1115,7 @@ class AutoTrader:
                     closed_rev += 1
                     self._set_post_close_cooldown(pos.symbol, trigger_reason, side=pos.side)
                     self._reversal_streak.pop(pos.id, None)
+                    self._dead_breadth_streak.pop(pos.id, None)
                     self._add_log(
                         "WARN",
                         f"🔄 REVERSAL EXIT {pos.symbol} @ ₹{exit_px:,.2f} | P&L ₹{res['pnl']:,.2f} | {trigger_reason}",
@@ -841,6 +1137,117 @@ class AutoTrader:
             df_higher = None
         return df_primary, df_higher
 
+    @staticmethod
+    def _extract_intraday_structure(df_ind) -> Dict[str, float | str]:
+        """Extract latest close, EMA8, and intraday VWAP (or session HLC3 anchor for zero-vol spot)."""
+        close_px = float(df_ind["Close"].iloc[-1])
+        ema8_val = float(df_ind["EMA_8"].iloc[-1]) if "EMA_8" in df_ind.columns else close_px
+        if math.isnan(ema8_val):
+            ema8_val = close_px
+
+        try:
+            today_df = df_ind[df_ind.index.date == df_ind.index[-1].date()] if hasattr(df_ind.index, "date") else df_ind.tail(25)
+            if today_df.empty:
+                today_df = df_ind.tail(25)
+        except Exception:
+            today_df = df_ind.tail(25)
+
+        anchor_px = 0.0
+        anchor_kind = "SessionAnchor"
+        has_vol = "Volume" in today_df.columns and float(today_df["Volume"].fillna(0).sum()) > 0
+        if has_vol and "VWAP" in df_ind.columns:
+            vwap_raw = float(df_ind["VWAP"].iloc[-1])
+            if not math.isnan(vwap_raw) and vwap_raw > 0:
+                anchor_px = vwap_raw
+                anchor_kind = "VWAP"
+
+        if anchor_px <= 0 and not today_df.empty:
+            typ = (today_df["High"].astype(float) + today_df["Low"].astype(float) + today_df["Close"].astype(float)) / 3.0
+            mean_val = float(typ.mean())
+            if not math.isnan(mean_val) and mean_val > 0:
+                anchor_px = mean_val
+
+        return {
+            "close": close_px,
+            "ema8": ema8_val,
+            "anchor_px": anchor_px,
+            "anchor_kind": anchor_kind,
+        }
+
+    def _passes_structure_and_breadth_decay(
+        self,
+        index_symbol: str,
+        direction: str,
+        eff_score: int,
+        breadth,
+        structure: Optional[Dict],
+        is_intraday: bool,
+    ) -> Tuple[bool, str]:
+        """
+        Block lagging EMA entries against intraday VWAP / constituent money flow
+        or when index breadth has sharply decayed from its recent intraday peak.
+        """
+        if not is_intraday or direction not in ("LONG", "SHORT"):
+            return True, ""
+
+        b_score: Optional[float] = None
+        if breadth is not None:
+            b_score = float(breadth.weighted_score)
+            today_str = datetime.now(IST).strftime("%Y-%m-%d")
+            now_ts = time.time()
+            with _SHARED_CACHE_LOCK:
+                hist = _SHARED_BREADTH_HISTORY.get(index_symbol, [])
+                hist = [
+                    (d, ts, sc) for (d, ts, sc) in hist
+                    if d == today_str and (now_ts - ts) <= 4500.0
+                ]
+                hist.append((today_str, now_ts, b_score))
+                _SHARED_BREADTH_HISTORY[index_symbol] = hist
+                recent_scores = [sc for (_, _, sc) in hist]
+
+            constituents = getattr(breadth, "constituents", None) or []
+            total_w = sum(float(getattr(c, "weight_pct", 0.0) or 0.0) for c in constituents)
+            if total_w > 0:
+                vwap_bull_pct = (
+                    sum(float(c.weight_pct) for c in constituents if getattr(c, "above_vwap", False)) / total_w * 100.0
+                )
+                if direction == "LONG" and vwap_bull_pct < 40.0:
+                    return False, f"Heavyweight VWAP bearish ({vwap_bull_pct:.0f}% above VWAP < 40%)"
+                if direction == "SHORT" and vwap_bull_pct > 60.0:
+                    return False, f"Heavyweight VWAP bullish ({vwap_bull_pct:.0f}% above VWAP > 60%)"
+
+            if recent_scores:
+                recent_peak = max(recent_scores)
+                recent_trough = min(recent_scores)
+                if direction == "LONG":
+                    if (recent_peak - b_score) >= 30.0 and b_score < 25.0:
+                        return False, f"Breadth decay ({recent_peak:+.0f}% -> {b_score:+.0f}%)"
+                    if b_score < 10.0 and eff_score < 10:
+                        return False, f"Weak index breadth ({b_score:+.0f}%) for Score {eff_score}/15"
+                else:
+                    if (b_score - recent_trough) >= 30.0 and b_score > -25.0:
+                        return False, f"Breadth recovery ({recent_trough:+.0f}% -> {b_score:+.0f}%)"
+                    if b_score > -10.0 and eff_score < 10:
+                        return False, f"Weak bearish breadth ({b_score:+.0f}%) for Score {eff_score}/15"
+
+        if structure and float(structure.get("anchor_px", 0.0) or 0.0) > 0:
+            close_px = float(structure["close"])
+            ema8_val = float(structure["ema8"])
+            anchor_px = float(structure["anchor_px"])
+            anchor_kind = str(structure.get("anchor_kind", "VWAP"))
+            strong_breadth = b_score is not None and (
+                (direction == "LONG" and b_score >= 55.0)
+                or (direction == "SHORT" and b_score <= -55.0)
+            )
+            comm_override = (index_symbol in COMMODITY_SPECS) and eff_score >= 10
+            if not strong_breadth and not comm_override:
+                if direction == "LONG" and close_px < anchor_px and close_px < ema8_val:
+                    return False, f"Spot below {anchor_kind} (₹{anchor_px:,.1f}) & EMA8"
+                if direction == "SHORT" and close_px > anchor_px and close_px > ema8_val:
+                    return False, f"Spot above {anchor_kind} (₹{anchor_px:,.1f}) & EMA8"
+
+        return True, ""
+
     def _scan_and_trade_fno(self, index_symbol: str, open_symbols: set) -> bool:
         if getattr(self.config, "fno_max_one_per_underlying", True):
             if any(sym.startswith(f"{index_symbol} ") for sym in open_symbols):
@@ -849,22 +1256,47 @@ class AutoTrader:
         spec = ALL_FNO_SPECS[index_symbol]
         df, df_higher = self._get_primary_and_higher_df(spec["yf_symbol"])
         if df.empty or len(df) < 60:
+            self._add_log(
+                "WARN",
+                f"{index_symbol}: Skipped scan — insufficient candle data ({len(df)} bars).",
+            )
             return False
 
-        df_ind = TechnicalIndicators.add_all_indicators(df)
-        regime = self.regime_detector.detect(df_ind)
-        macro_sent = self._get_macro_news_sentiment("global" if index_symbol in COMMODITY_SPECS else "india")
-        decision = self.confluence.analyze(
-            df=df_ind,
-            df_higher_tf=df_higher,
-            sentiment_result=macro_sent,
-            symbol=spec["yf_symbol"],
-            precomputed=True,
-        )
+        tf_key = str(getattr(self.config, "timeframe", "15m") or "15m").lower()
+        bar_sig = (len(df), str(df.index[-1]), round(float(df["Close"].iloc[-1]), 4))
+        cache_key = (index_symbol, tf_key)
+        now_scan_ts = time.time()
+
+        regime = None
+        decision = None
+        structure_ctx = None
+        with _SHARED_CACHE_LOCK:
+            cached_scan = _SHARED_FNO_ANALYSIS_CACHE.get(cache_key)
+            if cached_scan and (now_scan_ts - cached_scan[0] < 15.0) and cached_scan[1] == bar_sig:
+                regime, decision = cached_scan[2], cached_scan[3]
+                structure_ctx = cached_scan[4] if len(cached_scan) > 4 else None
+
+        if regime is None or decision is None or structure_ctx is None:
+            df_ind = TechnicalIndicators.add_all_indicators(df)
+            structure_ctx = self._extract_intraday_structure(df_ind)
+            if regime is None or decision is None:
+                regime = self.regime_detector.detect(df_ind)
+                macro_sent = self._get_macro_news_sentiment("global" if index_symbol in COMMODITY_SPECS else "india")
+                decision = self.confluence.analyze(
+                    df=df_ind,
+                    df_higher_tf=df_higher,
+                    sentiment_result=macro_sent,
+                    symbol=spec["yf_symbol"],
+                    precomputed=True,
+                )
+            with _SHARED_CACHE_LOCK:
+                _SHARED_FNO_ANALYSIS_CACHE[cache_key] = (now_scan_ts, bar_sig, regime, decision, structure_ctx)
 
         eff_score = decision.confluence_score
         eff_grade = decision.grade.value
         breadth_note = ""
+        b_score_val: Optional[float] = None
+        breadth = None
 
         # Weighted Index Constituent Breadth Filter & Boost (NIFTY, BANKNIFTY, SENSEX)
         if getattr(self.config, "enable_index_breadth", True) and IndexBreadthEngine.is_supported(index_symbol):
@@ -872,6 +1304,7 @@ class AutoTrader:
             breadth = self.breadth_engine.analyze(index_symbol, interval=tf)
             if breadth is not None:
                 b_score = breadth.weighted_score
+                b_score_val = float(b_score)
                 breadth_note = f" | Breadth {b_score:+.0f}% ({breadth.breadth_signal})"
 
                 # 1. Fakeout Filter: reject if heavyweights strongly oppose index direction
@@ -916,13 +1349,16 @@ class AutoTrader:
 
         now_ist = datetime.now(IST)
         tf = getattr(self.config, "timeframe", "15m")
+        is_intraday_tf = tf in ("5m", "15m", "1h")
+        use_ist_gate = not getattr(self.config, "demo_24_7", False)
         ok_quality, q_reason = ConfluenceEngine.passes_quality_filters(
             decision=decision,
-            is_intraday=(tf in ("5m", "15m", "1h")),
+            is_intraday=is_intraday_tf,
             effective_score=eff_score,
-            bar_hour_ist=now_ist.hour,
-            bar_minute_ist=now_ist.minute,
+            bar_hour_ist=now_ist.hour if use_ist_gate else None,
+            bar_minute_ist=now_ist.minute if use_ist_gate else 0,
             is_mcx=(index_symbol in COMMODITY_SPECS),
+            breadth_score=b_score_val,
         )
         if not ok_quality:
             self._add_log(
@@ -931,10 +1367,37 @@ class AutoTrader:
             )
             return False
 
+        ok_struct, s_reason = self._passes_structure_and_breadth_decay(
+            index_symbol=index_symbol,
+            direction=decision.direction,
+            eff_score=eff_score,
+            breadth=breadth,
+            structure=structure_ctx,
+            is_intraday=is_intraday_tf,
+        )
+        if not ok_struct:
+            self._add_log(
+                "SCAN",
+                f"{index_symbol} {decision.direction}: {s_reason}{breadth_note} — Entry skipped.",
+            )
+            return False
+
+        dir_losses = self._get_today_directional_sl_losses(index_symbol, decision.direction)
+        if dir_losses >= 2:
+            now_ts = time.time()
+            skip_key = f"dirloss:{index_symbol}:{decision.direction}"
+            if now_ts - self._cash_skip_log_ts.get(skip_key, 0.0) >= 600:
+                self._cash_skip_log_ts[skip_key] = now_ts
+                self._add_log(
+                    "WARN",
+                    f"{index_symbol} {decision.direction}: Halted same-direction re-entries today ({dir_losses}/2 SL losses); opposite direction remains open.",
+                )
+            return False
+
         if self._is_in_cooldown(f"{index_symbol}:{decision.direction}", eff_score):
             self._add_log(
                 "SCAN",
-                f"{index_symbol} {decision.direction}: Short SL cooldown active (Score {eff_score}/15 < 10) — Entry skipped.",
+                f"{index_symbol} {decision.direction}: Short SL cooldown active (Score {eff_score}/15 < 12) — Entry skipped.",
             )
             return False
 
@@ -946,12 +1409,84 @@ class AutoTrader:
             grade=eff_grade,
             lots=self.config.lots_per_fno_trade,
             exit_profile=getattr(self.config, "fno_exit_profile", "BOTH"),
+            force_refresh=True,
+            intraday_capped=bool(getattr(self.config, "fno_intraday_square_off", True)),
         )
         if not setup or setup.entry_premium < 0.50:
+            self._add_log(
+                "SCAN",
+                f"{index_symbol} {decision.direction}: Score {eff_score}/15 (Grade {eff_grade}) passed, skipped by Option Chain / PCR filter.",
+            )
             return False
 
+        # Never place live/commodity F&O trades on synthetic USD-converted fallback pricing
+        src = str(getattr(setup, "data_source", "") or "")
+        is_comm = index_symbol in COMMODITY_SPECS
+        need_live_mcx = is_comm and src != "ANGELONE_LIVE"
+        need_live_idx = False
+        has_ao_creds = False
+        try:
+            from core.broker_angelone import AngelOneBroker, get_angelone_broker
+            has_ao_creds = AngelOneBroker.has_credentials()
+        except Exception:
+            has_ao_creds = False
+        if not is_comm and src == "SYNTHETIC_LIVE_SPOT" and not getattr(self.config, "demo_24_7", False):
+            need_live_idx = has_ao_creds
+        if need_live_mcx or need_live_idx:
+            now_ts = time.time()
+            skip_key = f"synth:{index_symbol}"
+            if now_ts - self._cash_skip_log_ts.get(skip_key, 0.0) >= 300:
+                self._cash_skip_log_ts[skip_key] = now_ts
+                self._add_log(
+                    "WARN",
+                    f"{index_symbol}: Skipped entry — live Angel One option feed unavailable (blocked synthetic {src} strike).",
+                )
+            return False
+
+        # Verify contract resolves to a real listed exchange symbol & snap entry to latest live LTP
+        if is_comm or (has_ao_creds and not getattr(self.config, "demo_24_7", False)):
+            try:
+                brk = get_angelone_broker()
+                opt_res = brk.resolve_option_contract(setup.contract_name, setup.expiry_date)
+                if not opt_res:
+                    now_ts = time.time()
+                    skip_key = f"unres:{index_symbol}"
+                    if now_ts - self._cash_skip_log_ts.get(skip_key, 0.0) >= 300:
+                        self._cash_skip_log_ts[skip_key] = now_ts
+                        self._add_log(
+                            "WARN",
+                            f"{index_symbol}: Skipped {setup.contract_name} ({setup.expiry_date}) — contract not listed in Scrip Master.",
+                        )
+                    return False
+                live_px = brk.get_best_ltp(opt_res[0], opt_res[1], opt_res[2], max_ws_age_sec=15.0)
+                if live_px is None or live_px <= 0:
+                    if is_comm:
+                        now_ts = time.time()
+                        skip_key = f"noltp:{index_symbol}"
+                        if now_ts - self._cash_skip_log_ts.get(skip_key, 0.0) >= 300:
+                            self._cash_skip_log_ts[skip_key] = now_ts
+                            self._add_log(
+                                "WARN",
+                                f"{index_symbol}: Skipped {setup.contract_name} — live exchange LTP unavailable at order time.",
+                            )
+                        return False
+                else:
+                    old_ep = float(setup.entry_premium)
+                    new_ep = self.paper_trader._round_tick(float(live_px), setup.contract_name)
+                    if old_ep > 0 and new_ep > 0 and abs(new_ep - old_ep) / old_ep >= 0.002:
+                        ratio = new_ep / old_ep
+                        setup.entry_premium = new_ep
+                        setup.stop_loss_premium = self.paper_trader._round_tick(setup.stop_loss_premium * ratio, setup.contract_name)
+                        setup.target_1_premium = self.paper_trader._round_tick(setup.target_1_premium * ratio, setup.contract_name)
+                        setup.target_2_premium = self.paper_trader._round_tick(setup.target_2_premium * ratio, setup.contract_name)
+            except Exception as ver_err:
+                if is_comm:
+                    logger.debug("Contract live verification failed for %s: %s", setup.contract_name, ver_err)
+                    return False
+
         # Re-check fresh SQLite open positions immediately before placing order to prevent duplicates
-        fresh_open = {p.symbol for p in self.paper_trader.get_open_positions()}
+        fresh_open_list = self.paper_trader.get_open_positions()
+        fresh_open = {p.symbol for p in fresh_open_list}
         open_symbols.update(fresh_open)
         if setup.contract_name in open_symbols:
             return False
@@ -961,17 +1496,23 @@ class AutoTrader:
         if self._is_in_cooldown(setup.contract_name, eff_score):
             return False
 
-        # Enforce whole-lot affordability (e.g., GOLD/SILVER high premium contracts)
+        # Enforce whole-lot affordability & max per-trade capital allocation cap
         qty = setup.quantity
         lot_cost = setup.lot_size * setup.entry_premium
-        available_cash = float(self.paper_trader.cash) * 0.90
-        if qty * setup.entry_premium > available_cash and lot_cost > 0:
-            max_whole_lots = int(available_cash // lot_cost)
+        trade_budget = self._get_trade_budget(fresh_open_list)
+        if qty * setup.entry_premium > trade_budget and lot_cost > 0:
+            max_whole_lots = int(trade_budget // lot_cost)
             if max_whole_lots < 1:
-                self._add_log(
-                    "WARN",
-                    f"Skipped {setup.contract_name}: 1 whole lot (x{setup.lot_size} @ ₹{setup.entry_premium:.2f} = ₹{lot_cost:,.0f}) exceeds available cash.",
-                )
+                now_ts = time.time()
+                last_skip = self._cash_skip_log_ts.get(setup.contract_name, 0.0)
+                if now_ts - last_skip >= 900:
+                    self._cash_skip_log_ts[setup.contract_name] = now_ts
+                    cap_pct = float(getattr(self.config, "max_trade_capital_pct", 50.0) or 50.0)
+                    limit_label = "available balance" if cap_pct >= 100.0 else f"{cap_pct:.0f}% cap / cash"
+                    self._add_log(
+                        "WARN",
+                        f"Skipped {setup.contract_name}: 1 whole lot (x{setup.lot_size} @ ₹{setup.entry_premium:.2f} = ₹{lot_cost:,.0f}) exceeds trade budget ₹{trade_budget:,.0f} ({limit_label}).",
+                    )
                 return False
             qty = max_whole_lots * setup.lot_size
 
@@ -1023,11 +1564,15 @@ class AutoTrader:
         if self._is_in_cooldown(f"{symbol}:{decision.direction}", decision.confluence_score) or self._is_in_cooldown(symbol, decision.confluence_score):
             return False
 
+        now_ist = datetime.now(IST)
         tf = getattr(self.config, "timeframe", "15m")
+        use_ist_gate = not getattr(self.config, "demo_24_7", False)
         ok_quality, _ = ConfluenceEngine.passes_quality_filters(
             decision=decision,
             is_intraday=(tf in ("5m", "15m", "1h")),
             effective_score=decision.confluence_score,
+            bar_hour_ist=now_ist.hour if use_ist_gate else None,
+            bar_minute_ist=now_ist.minute if use_ist_gate else 0,
         )
         if not ok_quality:
             return False
@@ -1043,9 +1588,19 @@ class AutoTrader:
 
         qty = pos_size.shares
         lev = getattr(self.config, "mis_leverage", 5) if getattr(self.config, "mis_intraday_mode", True) else 1
-        if lev > 1 and decision.entry_price > 0:
-            max_affordable = int((self.paper_trader.cash * 0.90) / decision.entry_price)
-            qty = max(1, min(qty * lev, max_affordable))
+        trade_budget = self._get_trade_budget()
+        if decision.entry_price > 0:
+            max_affordable = int(trade_budget // decision.entry_price)
+            if max_affordable < 1:
+                now_ts = time.time()
+                if now_ts - self._cash_skip_log_ts.get(symbol, 0.0) >= 900:
+                    self._cash_skip_log_ts[symbol] = now_ts
+                    self._add_log(
+                        "WARN",
+                        f"Skipped {symbol}: 1 share @ ₹{decision.entry_price:,.2f} exceeds trade budget (₹{trade_budget:,.0f}).",
+                    )
+                return False
+            qty = max(1, min(qty * max(1, lev), max_affordable))
 
         tag = f"MIS {lev}x" if getattr(self.config, "mis_intraday_mode", True) else "CNC 1x"
         side = "BUY" if decision.direction == "LONG" else "SELL"
@@ -1117,11 +1672,13 @@ class AutoTrader:
             try:
                 cache = oc_cache if oc_cache is not None else {}
                 if idx not in cache:
-                    cache[idx] = self.fno_engine.get_option_chain(idx)
+                    cache[idx] = self.fno_engine.get_option_chain(idx, force_refresh=True)
                 oc_obj = cache[idx]
                 if oc_obj.spot_price > 0 and not oc_obj.chain_df.empty:
                     match = oc_obj.chain_df[oc_obj.chain_df["Strike"] == float(strike_str)]
-                    if not match.empty:
+                    live_col = f"{opt_type}_Live"
+                    has_live_flag = live_col in oc_obj.chain_df.columns
+                    if not match.empty and (not has_live_flag or bool(match.iloc[0][live_col])):
                         val = float(match.iloc[0][f"{opt_type}_LTP"])
                         if val > 0:
                             return val

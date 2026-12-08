@@ -12,17 +12,36 @@ Handles:
 from __future__ import annotations
 
 import json
+import logging
 import os
 import threading
 import time
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
+logger = logging.getLogger(__name__)
+
 import pandas as pd
 import pyotp
 import requests
-from SmartApi import SmartConnect
-from SmartApi.smartWebSocketV2 import SmartWebSocketV2
+
+# SmartApi.smartConnect performs a timeout-less GET https://api.ipify.org at class import
+# and overwrites the result in its finally block; cap that call so offline/slow DNS never hangs 60s+.
+_orig_requests_get = requests.get
+
+
+def _fast_smartapi_get(url: Any, *args: Any, **kwargs: Any) -> Any:
+    if isinstance(url, str) and "api.ipify.org" in url and "timeout" not in kwargs:
+        kwargs["timeout"] = 1.0
+    return _orig_requests_get(url, *args, **kwargs)
+
+
+requests.get = _fast_smartapi_get
+try:
+    from SmartApi import SmartConnect
+    from SmartApi.smartWebSocketV2 import SmartWebSocketV2
+finally:
+    requests.get = _orig_requests_get
 
 from config.settings import DATA_DIR
 
@@ -57,6 +76,8 @@ class AngelOneBroker:
         self._client_code: Optional[str] = None
         self._api_key: Optional[str] = None
         self._last_login_at: Optional[str] = None
+        self._last_login_mono: float = 0.0
+        self._login_date: Optional[str] = None
         self._last_login_attempt: float = 0.0
         self._login_lock = threading.Lock()
         self._user_profile: Optional[Dict[str, Any]] = None
@@ -64,18 +85,22 @@ class AngelOneBroker:
         self._scrip_cache: Optional[List[Dict[str, Any]]] = None
         self._scrip_index: Dict[Tuple[str, str], Dict[str, Any]] = {}
         self._expiry_cache: Dict[Tuple[str, str, str], List[str]] = {}
+        self._lot_size_cache: Dict[Tuple[str, str, str, str], Optional[int]] = {}
 
         # WebSocket V2 state
         self._ws: Optional[SmartWebSocketV2] = None
         self._ws_thread: Optional[threading.Thread] = None
         self._ws_connected: bool = False
         self._ws_last_error: Optional[str] = None
+        self._ws_connecting_lock = threading.Lock()
+        self._ws_last_start_ts: float = 0.0
         self._live_ticks: Dict[str, Dict[str, Any]] = {}
         self._token_meta: Dict[str, Dict[str, Any]] = {}
         self._subscribed_tokens: Dict[int, set] = {}
         self._tick_lock = threading.Lock()
         self._candle_lock = threading.Lock()
         self._last_candle_ts: float = 0.0
+        self._unsupported_ltp_tokens: set = set()
 
     # ------------------------------------------------------------------
     # Local Credential Storage (never committed to git, never logged)
@@ -141,7 +166,53 @@ class AngelOneBroker:
     # ------------------------------------------------------------------
     @property
     def is_logged_in(self) -> bool:
-        return bool(self._smart_api and self._jwt_token and self._feed_token)
+        if not (self._smart_api and self._jwt_token and self._feed_token):
+            return False
+        today_str = datetime.now().strftime("%Y-%m-%d")
+        if self._login_date and self._login_date != today_str:
+            return False
+        if self._last_login_mono > 0 and (time.time() - self._last_login_mono) > 43200:
+            return False
+        return True
+
+    @staticmethod
+    def _is_token_expired_resp(
+        resp: Optional[Dict[str, Any]] = None, exc: Optional[Exception] = None
+    ) -> bool:
+        """Detect SmartAPI JWT/session expiry errors (AG8001 / Invalid Token)."""
+        if isinstance(resp, dict):
+            err = str(resp.get("errorcode") or resp.get("errorCode") or "").upper()
+            msg = str(resp.get("message") or "").lower()
+            if err in {"AG8001", "AG8002", "AG8003"}:
+                return True
+            if "invalid token" in msg or "token is expired" in msg or "session expired" in msg:
+                return True
+        if exc is not None:
+            e_str = str(exc).lower()
+            if "ag8001" in e_str or "invalid token" in e_str or "token is expired" in e_str:
+                return True
+        return False
+
+    def _invalidate_session(self, reason: str = "") -> None:
+        """Clear expired SmartAPI tokens and close any stale WebSocket connection."""
+        logger.warning("Invalidating Angel One SmartAPI session (%s); will re-login.", reason or "expired")
+        self._smart_api = None
+        self._jwt_token = None
+        self._refresh_token = None
+        self._feed_token = None
+        self._login_date = None
+        self._last_login_mono = 0.0
+        self._last_login_attempt = 0.0
+        self.stop_websocket()
+
+    def _handle_expired_token(self, source: str = "") -> bool:
+        """Invalidate current expired token and immediately re-authenticate once."""
+        with self._login_lock:
+            # Another thread may already have just refreshed the session within the last 10s
+            if self.is_logged_in and self._last_login_mono > 0 and (time.time() - self._last_login_mono) < 10.0:
+                return True
+            self._invalidate_session(source or "AG8001")
+        return self.ensure_logged_in()
 
     def get_session_info(self) -> Dict[str, Any]:
         return {
@@ -183,7 +254,10 @@ class AngelOneBroker:
             self._smart_api = smart_api
             self._api_key = api_key
             self._client_code = client_code
-            self._last_login_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            now_dt = datetime.now()
+            self._last_login_at = now_dt.strftime("%Y-%m-%d %H:%M:%S")
+            self._login_date = now_dt.strftime("%Y-%m-%d")
+            self._last_login_mono = time.time()
 
             try:
                 prof = smart_api.getProfile(self._refresh_token)
@@ -193,12 +267,14 @@ class AngelOneBroker:
                 self._user_profile = {}
 
             self._last_candle_ts = time.time()
+            self._unsupported_ltp_tokens.clear()
+            self._ws_last_error = None
             return True, f"Connected as {client_code} at {self._last_login_at}"
         except Exception as exc:
             return False, f"Authentication error: {exc}"
 
     def ensure_logged_in(self) -> bool:
-        """Auto-login using saved local credentials if not yet connected."""
+        """Auto-login using saved local credentials if not yet connected or expired."""
         if self.is_logged_in:
             return True
         if not self.has_credentials():
@@ -207,10 +283,16 @@ class AngelOneBroker:
             if self.is_logged_in:
                 return True
             now = time.time()
-            if now - self._last_login_attempt < 30.0:
+            if now - self._last_login_attempt < 15.0:
                 return False
             self._last_login_attempt = now
-            ok, _ = self.login()
+            # Ensure stale WS from any previous day/token is torn down before fresh session
+            self.stop_websocket()
+            ok, msg = self.login()
+            if ok:
+                logger.info("Angel One auto-login succeeded: %s", msg)
+            else:
+                logger.warning("Angel One auto-login failed: %s", msg)
             return ok
 
     # Known index mappings from Yahoo Finance tickers to Angel One tokens
@@ -379,10 +461,10 @@ class AngelOneBroker:
         return None
 
     def get_best_ltp(
-        self, exchange: str, tradingsymbol: str, symboltoken: str
+        self, exchange: str, tradingsymbol: str, symboltoken: str, max_ws_age_sec: float = 90.0
     ) -> Optional[float]:
-        """Return WebSocket tick LTP if live, otherwise REST ltpData."""
-        tick = self.get_live_tick(symboltoken)
+        """Return fresh WebSocket tick LTP if live, otherwise REST ltpData."""
+        tick = self.get_live_tick(symboltoken, max_age_sec=max_ws_age_sec)
         if tick and tick.get("ltp") and float(tick["ltp"]) > 0:
             return float(tick["ltp"])
         return self.get_ltp(exchange, tradingsymbol, symboltoken)
@@ -433,6 +515,7 @@ class AngelOneBroker:
     def _build_scrip_index(self, data: List[Dict[str, Any]]) -> None:
         self._scrip_cache = data
         self._expiry_cache = {}
+        self._lot_size_cache = {}
         idx: Dict[Tuple[str, str], Dict[str, Any]] = {}
         for row in data:
             exch = str(row.get("exch_seg", "")).upper()
@@ -515,6 +598,10 @@ class AngelOneBroker:
                 except ValueError:
                     continue
 
+        cache_key = (exch_u, name_u, inst_u, target_exp)
+        if cache_key in self._lot_size_cache:
+            return self._lot_size_cache[cache_key]
+
         today = datetime.now().date()
         nearest_dt = None
         nearest_lot: Optional[int] = None
@@ -538,6 +625,7 @@ class AngelOneBroker:
             exp_raw = str(row.get("expiry", "")).strip().upper()
             if target_exp:
                 if exp_raw == target_exp:
+                    self._lot_size_cache[cache_key] = lot_val
                     return lot_val
                 continue
 
@@ -553,6 +641,7 @@ class AngelOneBroker:
             elif nearest_lot is None:
                 nearest_lot = lot_val
 
+        self._lot_size_cache[cache_key] = nearest_lot
         return nearest_lot
 
     def search_scrips(
@@ -582,17 +671,34 @@ class AngelOneBroker:
     def get_ltp(
         self, exchange: str, tradingsymbol: str, symboltoken: str
     ) -> Optional[float]:
-        """Fetch live Last Traded Price via SmartConnect.ltpData."""
-        if not self.is_logged_in or self._smart_api is None:
+        """Fetch live Last Traded Price via SmartConnect.ltpData (auto-relogins once on expired token)."""
+        if not self.ensure_logged_in() or self._smart_api is None:
             return None
-        try:
-            resp = self._smart_api.ltpData(exchange, tradingsymbol, symboltoken)
-            if resp and resp.get("status") and resp.get("data"):
-                ltp = resp["data"].get("ltp")
-                return float(ltp) if ltp is not None else None
+        tok_key = (str(exchange).upper(), str(symboltoken))
+        if tok_key in self._unsupported_ltp_tokens:
             return None
-        except Exception:
-            return None
+        for attempt in range(2):
+            try:
+                api = self._smart_api
+                if api is None:
+                    return None
+                resp = api.ltpData(exchange, tradingsymbol, symboltoken)
+                if resp and resp.get("status") and resp.get("data"):
+                    ltp = resp["data"].get("ltp")
+                    return float(ltp) if ltp is not None else None
+                if attempt == 0 and self._is_token_expired_resp(resp):
+                    if self._handle_expired_token("ltpData"):
+                        continue
+                err = str((resp or {}).get("errorcode") or (resp or {}).get("errorCode") or "").upper()
+                if err == "AB4046":
+                    self._unsupported_ltp_tokens.add(tok_key)
+                return None
+            except Exception as exc:
+                if attempt == 0 and self._is_token_expired_resp(exc=exc):
+                    if self._handle_expired_token("ltpData"):
+                        continue
+                return None
+        return None
 
     def get_historical_candles(
         self,
@@ -603,10 +709,10 @@ class AngelOneBroker:
         to_dt: str,
     ) -> pd.DataFrame:
         """
-        Fetch OHLCV candles via SmartConnect.getCandleData.
+        Fetch OHLCV candles via SmartConnect.getCandleData (auto-relogins on expired JWT).
         from_dt / to_dt format: 'YYYY-MM-DD HH:MM'
         """
-        if not self.is_logged_in or self._smart_api is None:
+        if not self.ensure_logged_in() or self._smart_api is None:
             return pd.DataFrame()
         mapped_interval = VALID_INTERVALS.get(interval, interval)
         params = {
@@ -616,13 +722,17 @@ class AngelOneBroker:
             "fromdate": from_dt,
             "todate": to_dt,
         }
+        reauthed = False
         for attempt in range(3):
             try:
+                api = self._smart_api
+                if api is None:
+                    return pd.DataFrame()
                 with self._candle_lock:
                     elapsed = time.time() - self._last_candle_ts
                     if elapsed < 0.65:
                         time.sleep(0.65 - elapsed)
-                    resp = self._smart_api.getCandleData(params)
+                    resp = api.getCandleData(params)
                     self._last_candle_ts = time.time()
 
                 if resp and resp.get("status") and resp.get("data"):
@@ -636,14 +746,23 @@ class AngelOneBroker:
                         df[col] = pd.to_numeric(df[col], errors="coerce")
                     return df
 
+                if not reauthed and self._is_token_expired_resp(resp):
+                    reauthed = True
+                    if self._handle_expired_token("getCandleData"):
+                        continue
+
                 msg = str((resp or {}).get("message", "") or "").lower()
-                err = str((resp or {}).get("errorcode", "") or "")
+                err = str((resp or {}).get("errorcode") or (resp or {}).get("errorCode") or "").upper()
                 # Retry on transient rate limit / gateway errors
-                if attempt < 2 and ("rate" in msg or "exceed" in msg or "too many" in msg or err in {"AB1004", "AB1019", "AB1021", "AG8001"} or not resp):
+                if attempt < 2 and ("rate" in msg or "exceed" in msg or "too many" in msg or err in {"AB1004", "AB1019", "AB1021"} or not resp):
                     time.sleep(1.5 * (attempt + 1))
                     continue
                 return pd.DataFrame()
             except Exception as exc:
+                if not reauthed and self._is_token_expired_resp(exc=exc):
+                    reauthed = True
+                    if self._handle_expired_token("getCandleData"):
+                        continue
                 if attempt < 2:
                     exc_str = str(exc).lower()
                     delay = 2.0 * (attempt + 1) if ("rate" in exc_str or "exceed" in exc_str) else 1.1 * (attempt + 1)
@@ -739,27 +858,85 @@ class AngelOneBroker:
     def get_market_data_full(self, exchange: str, tokens: List[str]) -> Dict[str, Dict[str, Any]]:
         """
         Batch-fetch FULL market quote (ltp, opnInterest, tradeVolume, netChange) via SmartConnect.getMarketData.
-        Supports NFO, BFO, MCX, NSE, BSE in batches of up to 50 tokens.
+        Supports NFO, BFO, MCX, NSE, BSE in batches of up to 50 tokens. Auto-relogins once on expired token.
         """
         out: Dict[str, Dict[str, Any]] = {}
-        if not self.is_logged_in or self._smart_api is None or not tokens:
+        if not self.ensure_logged_in() or self._smart_api is None or not tokens:
             return out
 
         exch_u = exchange.upper()
         unique_tokens = [str(t).strip() for t in dict.fromkeys(tokens) if str(t).strip()]
+        reauthed = False
         for i in range(0, len(unique_tokens), 50):
             batch = unique_tokens[i:i + 50]
-            try:
-                resp = self._smart_api.getMarketData("FULL", {exch_u: batch})
-                if resp and resp.get("status") and isinstance(resp.get("data"), dict):
-                    for item in resp["data"].get("fetched", []):
-                        tok = str(item.get("symbolToken", "")).strip()
-                        if not tok:
+            for attempt in range(2):
+                try:
+                    api = self._smart_api
+                    if api is None:
+                        break
+                    resp = api.getMarketData("FULL", {exch_u: batch})
+                    if resp and resp.get("status") and isinstance(resp.get("data"), dict):
+                        for item in resp["data"].get("fetched", []):
+                            tok = str(item.get("symbolToken", "")).strip()
+                            if not tok:
+                                continue
+                            out[tok] = item
+                        break
+                    if attempt == 0 and not reauthed and self._is_token_expired_resp(resp):
+                        reauthed = True
+                        if self._handle_expired_token("getMarketData"):
                             continue
-                        out[tok] = item
-            except Exception as exc:
-                logger.debug("getMarketData FULL error (%s): %s", exch_u, exc)
+                    break
+                except Exception as exc:
+                    if attempt == 0 and not reauthed and self._is_token_expired_resp(exc=exc):
+                        reauthed = True
+                        if self._handle_expired_token("getMarketData"):
+                            continue
+                    logger.debug("getMarketData FULL error (%s): %s", exch_u, exc)
+                    break
         return out
+
+    def get_option_strikes(self, underlying: str, expiry_str: str) -> List[float]:
+        """Return sorted available option strikes from Scrip Master for an underlying + expiry."""
+        self._load_scrip_cache()
+        if not self._scrip_cache:
+            return []
+        idx = str(underlying or "").strip().upper()
+        if idx in ("CRUDEOIL", "GOLD", "SILVER", "NATURALGAS"):
+            exch, inst = "MCX", "OPTFUT"
+        elif idx == "SENSEX":
+            exch, inst = "BFO", "OPTIDX"
+        else:
+            exch, inst = "NFO", "OPTIDX"
+
+        target_exp = ""
+        for fmt in ("%d-%b-%Y", "%d%b%Y"):
+            try:
+                target_exp = datetime.strptime(str(expiry_str).strip(), fmt).strftime("%d%b%Y").upper()
+                break
+            except ValueError:
+                continue
+        if not target_exp:
+            return []
+
+        strikes_set = set()
+        for row in self._scrip_cache:
+            if str(row.get("exch_seg", "")).upper() != exch:
+                continue
+            if str(row.get("name", "")).upper() != idx:
+                continue
+            if str(row.get("instrumenttype", "")).upper() != inst:
+                continue
+            if str(row.get("expiry", "")).strip().upper() != target_exp:
+                continue
+            try:
+                raw_s = float(row.get("strike", 0))
+            except (TypeError, ValueError):
+                continue
+            if raw_s > 0:
+                s_val = round(raw_s / 100.0, 2)
+                strikes_set.add(int(round(s_val)) if s_val.is_integer() else s_val)
+        return sorted(strikes_set)
 
     def get_option_chain_snapshot(
         self,
@@ -839,8 +1016,8 @@ class AngelOneBroker:
             vol_val = int(float(quote.get("tradeVolume") or 0))
             net_chg = float(quote.get("netChange") or 0.0)
 
-            # Prefer fresher WebSocket tick LTP/OI if live
-            ws_tick = self.get_live_tick(tok)
+            # Prefer fresher WebSocket tick LTP/OI only if genuinely live (<= 90s old)
+            ws_tick = self.get_live_tick(tok, max_age_sec=90.0)
             if ws_tick and ws_tick.get("ltp") and float(ws_tick["ltp"]) > 0:
                 ltp_val = float(ws_tick["ltp"])
                 if ws_tick.get("oi") is not None:
@@ -848,18 +1025,18 @@ class AngelOneBroker:
                 if ws_tick.get("volume") is not None:
                     vol_val = int(float(ws_tick["volume"] or 0))
 
-            if ltp_val > 0:
+            if ltp_val > 0 and market_data.get(tok):
                 with self._tick_lock:
-                    if tok not in self._live_ticks:
-                        self._live_ticks[tok] = {
-                            "token": tok,
-                            "symbol": f"{idx} {strike_int} {opt_type}",
-                            "exchange": exch,
-                            "ltp": ltp_val,
-                            "volume": vol_val,
-                            "oi": oi_val,
-                            "received_at": now_hms,
-                        }
+                    self._live_ticks[tok] = {
+                        "token": tok,
+                        "symbol": f"{idx} {strike_int} {opt_type}",
+                        "exchange": exch,
+                        "ltp": ltp_val,
+                        "volume": vol_val,
+                        "oi": oi_val,
+                        "received_at": now_hms,
+                        "received_ts": time.time(),
+                    }
 
             result[(strike_int, opt_type)] = {
                 "ltp": ltp_val,
@@ -963,20 +1140,35 @@ class AngelOneBroker:
         if self._ws_connected and self._ws is not None:
             self.subscribe_tokens(tokens)
             return True, "Live Angel One WebSocket already streaming (tokens synced)."
-        return self.start_websocket(tokens)
+        with self._ws_connecting_lock:
+            if self._ws_connected and self._ws is not None:
+                self.subscribe_tokens(tokens)
+                return True, "Live Angel One WebSocket already streaming (tokens synced)."
+            now_ts = time.time()
+            if now_ts - self._ws_last_start_ts < 20.0:
+                return False, "SmartWebSocket V2 reconnect throttled (cooldown active)."
+            self._ws_last_start_ts = now_ts
+            # If the previous WebSocket closed with an error, refresh SmartAPI tokens cleanly before reconnecting
+            if self._ws_last_error:
+                self._handle_expired_token(f"ws:{self._ws_last_error}")
+                if not self.ensure_logged_in():
+                    return False, "Angel One re-login failed before WebSocket reconnect."
+            return self.start_websocket(tokens)
 
     def start_websocket(self, token_list: List[Dict[str, Any]]) -> Tuple[bool, str]:
         """
         Start SmartWebSocketV2 in a daemon thread.
         token_list example: [{"exchangeType": 1, "tokens": ["26000", "26009"]}]
         """
-        if not self.is_logged_in:
+        if not self.ensure_logged_in():
             return False, "Login required before starting WebSocket."
         if self._ws_connected and self._ws is not None:
             self.subscribe_tokens(token_list)
             return True, "WebSocket already running."
         if not token_list:
             return False, "No tokens provided to subscribe."
+
+        self.stop_websocket()
 
         try:
             sws = SmartWebSocketV2(
@@ -1009,6 +1201,7 @@ class AngelOneBroker:
                         "oi": message.get("open_interest"),
                         "exchange_timestamp": message.get("exchange_timestamp"),
                         "received_at": datetime.now().strftime("%H:%M:%S"),
+                        "received_ts": time.time(),
                     }
 
             def on_open(wsapp: Any) -> None:
@@ -1058,11 +1251,17 @@ class AngelOneBroker:
                 pass
             self._ws = None
 
-    def get_live_tick(self, token: str) -> Optional[Dict[str, Any]]:
-        """Thread-safe read of the latest WebSocket tick for a token."""
+    def get_live_tick(self, token: str, max_age_sec: Optional[float] = 90.0) -> Optional[Dict[str, Any]]:
+        """Thread-safe read of the latest WebSocket tick if within max_age_sec."""
         with self._tick_lock:
             tick = self._live_ticks.get(str(token))
-            return dict(tick) if tick else None
+            if not tick:
+                return None
+            if max_age_sec is not None:
+                ts = float(tick.get("received_ts") or 0.0)
+                if ts <= 0.0 or (time.time() - ts) > float(max_age_sec):
+                    return None
+            return dict(tick)
 
     def get_all_live_ticks(self) -> Dict[str, Dict[str, Any]]:
         with self._tick_lock:

@@ -9,6 +9,7 @@ import json
 import os
 import math
 import re
+import threading
 from contextlib import contextmanager
 from datetime import datetime, date
 from dataclasses import dataclass, field, asdict
@@ -150,6 +151,10 @@ class PaperTrader:
 
         self.initial_capital = float(initial_capital)
         self.commission_rate = float(commission_rate)
+        self._dd_lock = threading.Lock()
+        self._dd_last_id: int = 0
+        self._dd_peak: Optional[float] = None
+        self._dd_max_pct: float = 0.0
 
         # Initialize SQLite tables
         self._init_db()
@@ -159,7 +164,6 @@ class PaperTrader:
         """Create and configure a SQLite connection managed as a context manager."""
         conn = sqlite3.connect(self.db_path, timeout=30.0)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode = WAL")
         conn.execute("PRAGMA busy_timeout = 5000")
         try:
             yield conn
@@ -169,6 +173,7 @@ class PaperTrader:
     def _init_db(self):
         """Create database tables if they don't exist."""
         with self._get_connection() as conn:
+            conn.execute("PRAGMA journal_mode = WAL")
             cursor = conn.cursor()
 
             # Orders table
@@ -791,14 +796,14 @@ class PaperTrader:
                     auto_closed.append(res)
                     continue
 
-                # Mid-Lock (between T1 and T2): after T1 is cleared, lock +10% (Intraday) or +22% (Swing)
+                # Mid-Lock (between T1 and T2): after T1 is cleared, lock +10% (Intraday <=42% T2) or +22% (Swing)
                 if pos.target_1 == 0 and pos.target_2 > 0 and pos.entry_price > 0:
                     t2_gain = (pos.target_2 - pos.entry_price) / pos.entry_price
                     cur_gain = (current_price - pos.entry_price) / pos.entry_price
-                    if t2_gain <= 0.35 and cur_gain >= 0.22:
+                    if t2_gain <= 0.42 and cur_gain >= 0.22:
                         mid_sl = self._round_tick(pos.entry_price * 1.10, pos.symbol)
-                    elif t2_gain > 0.35 and cur_gain >= 0.55:
-                        mid_sl = self._round_tick(pos.entry_price * 1.22, pos.symbol)
+                    elif t2_gain > 0.42 and cur_gain >= 0.35:
+                        mid_sl = self._round_tick(pos.entry_price * 1.18, pos.symbol)
                     else:
                         mid_sl = 0.0
                     if mid_sl > pos.stop_loss:
@@ -920,6 +925,20 @@ class PaperTrader:
                     )
                     auto_closed.append(res)
                     continue
+
+                # Mid-Lock for Short (between T1 and T2): after T1 is cleared
+                if pos.target_1 == 0 and pos.target_2 > 0 and pos.entry_price > 0:
+                    t2_drop = (pos.entry_price - pos.target_2) / pos.entry_price
+                    cur_drop = (pos.entry_price - current_price) / pos.entry_price
+                    if t2_drop <= 0.42 and cur_drop >= 0.22:
+                        mid_sl = self._round_tick(pos.entry_price * 0.90, pos.symbol)
+                    elif t2_drop > 0.42 and cur_drop >= 0.35:
+                        mid_sl = self._round_tick(pos.entry_price * 0.82, pos.symbol)
+                    else:
+                        mid_sl = 0.0
+                    if mid_sl > 0 and (pos.stop_loss <= 0 or mid_sl < pos.stop_loss):
+                        self.update_stop_loss(pos.id, mid_sl)
+                        pos.stop_loss = mid_sl
 
                 # Runner Trailing Stop for Short: once T1 & T2 are cleared, trail SL 15% above live trough
                 if pos.target_1 == 0 and pos.target_2 == 0 and pos.target_3 > 0 and current_price > 0:
@@ -1427,31 +1446,44 @@ class PaperTrader:
         )
 
     def _calculate_max_drawdown(self, current_total: float = None) -> float:
-        """Calculate maximum peak-to-trough drawdown percentage."""
-        with self._get_connection() as conn:
-            cursor = conn.cursor()
-            cursor.execute("SELECT total_value FROM portfolio_history ORDER BY id ASC")
-            values = [float(row[0]) for row in cursor.fetchall()]
+        """Incrementally calculate maximum peak-to-trough drawdown percentage in O(delta_rows)."""
+        with self._dd_lock:
+            with self._get_connection() as conn:
+                cursor = conn.cursor()
+                cursor.execute(
+                    "SELECT id, total_value FROM portfolio_history WHERE id > ? ORDER BY id ASC",
+                    (self._dd_last_id,),
+                )
+                new_rows = cursor.fetchall()
 
-        if current_total is not None:
-            values.append(current_total)
+            if new_rows:
+                if self._dd_peak is None:
+                    init_cap = float(self._get_setting("initial_capital", str(self.initial_capital)))
+                    self._dd_peak = max(init_cap, float(new_rows[0][1]))
+                for row_id, raw_val in new_rows:
+                    val = float(raw_val)
+                    if val > self._dd_peak:
+                        self._dd_peak = val
+                    if self._dd_peak > 0:
+                        dd_pct = ((self._dd_peak - val) / self._dd_peak) * 100.0
+                        if dd_pct > self._dd_max_pct:
+                            self._dd_max_pct = dd_pct
+                    self._dd_last_id = int(row_id)
 
-        if not values:
-            return 0.0
+            peak = self._dd_peak
+            max_dd_pct = self._dd_max_pct
+            if current_total is not None:
+                if peak is None:
+                    init_cap = float(self._get_setting("initial_capital", str(self.initial_capital)))
+                    peak = max(init_cap, current_total)
+                if current_total > peak:
+                    peak = current_total
+                if peak > 0:
+                    dd_cur = ((peak - current_total) / peak) * 100.0
+                    if dd_cur > max_dd_pct:
+                        max_dd_pct = dd_cur
 
-        init_cap = float(self._get_setting("initial_capital", str(self.initial_capital)))
-        peak = max(init_cap, values[0])
-        max_dd_pct = 0.0
-
-        for val in values:
-            if val > peak:
-                peak = val
-            if peak > 0:
-                dd_pct = ((peak - val) / peak) * 100
-                if dd_pct > max_dd_pct:
-                    max_dd_pct = dd_pct
-
-        return round(max_dd_pct, 2)
+            return round(max_dd_pct, 2)
 
     # ════════════════════════════════════════════════════════
     # PERFORMANCE STATISTICS
@@ -1732,3 +1764,7 @@ class PaperTrader:
             """, (now_str, self.initial_capital, self.initial_capital))
 
             conn.commit()
+        with self._dd_lock:
+            self._dd_last_id = 0
+            self._dd_peak = None
+            self._dd_max_pct = 0.0

@@ -1,5 +1,5 @@
 import { useMemo } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useLocation } from 'react-router-dom';
 import {
   Area,
   AreaChart,
@@ -38,6 +38,7 @@ import {
 } from '../hooks/useApi';
 import { useStore } from '../store/useStore';
 import {
+  buildEnvSearch,
   cn,
   formatCompactCurrency,
   formatCurrency,
@@ -45,17 +46,25 @@ import {
 } from '../lib/utils';
 import { KPICard } from '../components/common/KPICard';
 import { DataTable, type DataTableColumn } from '../components/common/DataTable';
+import { EnvComparisonBar } from '../components/common/EnvComparisonBar';
 import { QtyCell } from '../components/common/QtyCell';
 import { StatusBadge } from '../components/common/StatusBadge';
+import { useChartTheme } from '../lib/theme';
 import type { Position } from '../types/trading';
 
-const ALLOCATION_COLORS = ['#334155', '#00d4aa', '#ffd93d'];
-
 export function Dashboard() {
+  const location = useLocation();
+  const activeEnv = useStore((s) => s.activeEnv);
+  const chartTheme = useChartTheme();
+  const allocationColors = useMemo(
+    () => [chartTheme.neutralSlice, chartTheme.profit, chartTheme.warning],
+    [chartTheme]
+  );
   const wsPortfolio = useStore((s) => s.portfolio);
   const wsOpenPositions = useStore((s) => s.openPositions);
   const wsBotStatus = useStore((s) => s.botStatus);
-  const wsConnected = useStore((s) => s.wsConnected);
+  const wsPositionsReceived = useStore((s) => s.wsPositionsReceived);
+  const wsPortfolioReceived = useStore((s) => s.wsPortfolioReceived);
 
   const { data: restPortfolio, isLoading: portfolioLoading } = usePortfolio();
   const { data: restOpenPositions, isLoading: openLoading } = useOpenPositions();
@@ -68,10 +77,10 @@ export function Dashboard() {
   const stopBot = useStopBot();
   const scanOnce = useScanOnce();
 
-  const portfolio = wsPortfolio ?? restPortfolio ?? null;
+  const portfolio = (wsPortfolioReceived ? wsPortfolio : null) ?? restPortfolio ?? wsPortfolio ?? null;
   const openPositions = useMemo(
-    () => (wsOpenPositions.length > 0 || wsConnected ? wsOpenPositions : (restOpenPositions ?? [])),
-    [restOpenPositions, wsConnected, wsOpenPositions]
+    () => (wsPositionsReceived ? wsOpenPositions : (restOpenPositions ?? [])),
+    [restOpenPositions, wsOpenPositions, wsPositionsReceived]
   );
   const botStatus = wsBotStatus ?? restBotStatus ?? null;
   const isBotRunning = Boolean(botStatus?.running);
@@ -152,7 +161,7 @@ export function Dashboard() {
       render: (row) => (
         <div className="flex items-center gap-2">
           <StatusBadge label={row.position_type} />
-          <span className="font-semibold text-[#f8fafc]">{row.symbol}</span>
+          <span className="font-semibold text-text-primary">{row.symbol}</span>
         </div>
       ),
     },
@@ -225,15 +234,17 @@ export function Dashboard() {
 
   return (
     <div className="space-y-6">
+      <EnvComparisonBar />
+
       {/* Top Action & Quick Market Strip */}
-      <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4 rounded-xl border border-[#2d3748] bg-gradient-to-r from-[#1a1f2e] via-[#171d2b] to-[#111827] p-4 shadow-lg">
+      <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4 rounded-xl border border-border bg-gradient-to-r from-bg-card via-bg-elevated to-bg-secondary p-4 shadow-lg">
         <div className="flex flex-wrap items-center gap-3">
           {isBotRunning ? (
             <button
               type="button"
               onClick={() => stopBot.mutate()}
               disabled={stopBot.isPending}
-              className="inline-flex items-center gap-2 rounded-xl bg-[#ff6b6b] px-4 py-2.5 text-xs font-bold text-[#0a0e17] shadow-lg shadow-[#ff6b6b]/20 hover:bg-[#ff5252] disabled:opacity-50 transition-all cursor-pointer"
+              className="inline-flex items-center gap-2 rounded-xl bg-loss px-4 py-2.5 text-xs font-bold text-on-solid shadow-lg shadow-loss/20 hover:bg-loss-hover disabled:opacity-50 transition-all cursor-pointer"
             >
               <Square className="h-3.5 w-3.5 fill-current" />
               {stopBot.isPending ? 'Stopping Bot...' : 'Stop Bot'}
@@ -243,7 +254,7 @@ export function Dashboard() {
               type="button"
               onClick={() => startBot.mutate()}
               disabled={startBot.isPending}
-              className="inline-flex items-center gap-2 rounded-xl bg-[#00d4aa] px-4 py-2.5 text-xs font-bold text-[#0a0e17] shadow-lg shadow-[#00d4aa]/25 hover:bg-[#00e6b8] disabled:opacity-50 transition-all cursor-pointer"
+              className="inline-flex items-center gap-2 rounded-xl bg-profit px-4 py-2.5 text-xs font-bold text-on-solid shadow-lg shadow-profit/25 hover:bg-profit-hover disabled:opacity-50 transition-all cursor-pointer"
             >
               <Play className="h-3.5 w-3.5 fill-current" />
               {startBot.isPending ? 'Starting Bot...' : 'Start Bot'}
@@ -254,15 +265,18 @@ export function Dashboard() {
             type="button"
             onClick={() => scanOnce.mutate()}
             disabled={scanOnce.isPending}
-            className="inline-flex items-center gap-2 rounded-xl border border-[#4ecdc4]/40 bg-[#4ecdc4]/10 px-4 py-2.5 text-xs font-bold text-[#4ecdc4] hover:bg-[#4ecdc4]/20 disabled:opacity-50 transition-all cursor-pointer"
+            className="inline-flex items-center gap-2 rounded-xl border border-accent/40 bg-accent/10 px-4 py-2.5 text-xs font-bold text-accent hover:bg-accent/20 disabled:opacity-50 transition-all cursor-pointer"
           >
             <RefreshCw className={cn('h-3.5 w-3.5', scanOnce.isPending && 'animate-spin')} />
             {scanOnce.isPending ? 'Scanning Markets...' : 'Scan Now'}
           </button>
 
           <Link
-            to="/auto-trader"
-            className="inline-flex items-center gap-1.5 rounded-xl border border-[#2d3748] bg-[#111827] px-3.5 py-2.5 text-xs font-semibold text-[#94a3b8] hover:border-[#4ecdc4]/40 hover:text-[#f8fafc] transition-colors"
+            to={{
+              pathname: '/auto-trader',
+              search: buildEnvSearch(location.search, activeEnv),
+            }}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-border bg-bg-secondary px-3.5 py-2.5 text-xs font-semibold text-text-secondary hover:border-accent/40 hover:text-text-primary transition-colors"
           >
             <span>Terminal Controls</span>
             <ArrowRight className="h-3.5 w-3.5" />
@@ -281,15 +295,15 @@ export function Dashboard() {
                 return (
                   <div
                     key={key}
-                    className="rounded-lg border border-[#2d3748] bg-[#0a0e17]/75 px-3 py-1.5 tabular-nums"
+                    className="rounded-lg border border-border bg-bg-primary/75 px-3 py-1.5 tabular-nums"
                   >
-                    <div className="flex items-center justify-between gap-2 text-[10px] font-semibold text-[#94a3b8]">
+                    <div className="flex items-center justify-between gap-2 text-[10px] font-semibold text-text-secondary">
                       <span>{key}</span>
-                      <span className={up ? 'text-[#00d4aa]' : 'text-[#ff6b6b]'}>
+                      <span className={up ? 'text-profit' : 'text-loss'}>
                         {formatPercent(quote?.change_pct ?? 0)}
                       </span>
                     </div>
-                    <div className="mt-0.5 text-xs font-bold text-[#f8fafc]">
+                    <div className="mt-0.5 text-xs font-bold text-text-primary">
                       {quote && quote.price > 0
                         ? quote.price.toLocaleString('en-IN', { maximumFractionDigits: 2 })
                         : '—'}
@@ -380,21 +394,21 @@ export function Dashboard() {
       {/* Charts Row: Equity Curve + Capital Allocation */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
         {/* Equity Curve AreaChart */}
-        <div className="lg:col-span-2 rounded-xl border border-[#2d3748] bg-[#1a1f2e] p-4 shadow-lg">
+        <div className="lg:col-span-2 rounded-xl border border-border bg-bg-card p-4 shadow-lg">
           <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
             <div>
-              <h2 className="text-sm font-bold text-[#f8fafc] flex items-center gap-2">
-                <Activity className="h-4 w-4 text-[#00d4aa]" />
+              <h2 className="text-sm font-bold text-text-primary flex items-center gap-2">
+                <Activity className="h-4 w-4 text-profit" />
                 Portfolio Equity Curve
               </h2>
-              <p className="text-xs text-[#94a3b8]">
+              <p className="text-xs text-text-secondary">
                 Real-time mark-to-market account valuation
               </p>
             </div>
             {portfolio && (
               <div className="text-right tabular-nums">
-                <span className="text-xs text-[#94a3b8]">Max Drawdown: </span>
-                <span className="text-xs font-bold text-[#ff6b6b]">
+                <span className="text-xs text-text-secondary">Max Drawdown: </span>
+                <span className="text-xs font-bold text-loss">
                   {portfolio.max_drawdown.toFixed(2)}%
                 </span>
               </div>
@@ -409,20 +423,20 @@ export function Dashboard() {
                 <AreaChart data={chartCurveData} margin={{ top: 8, right: 12, left: 4, bottom: 0 }}>
                   <defs>
                     <linearGradient id="equityGrad" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="5%" stopColor="#00d4aa" stopOpacity={0.35} />
-                      <stop offset="95%" stopColor="#00d4aa" stopOpacity={0.0} />
+                      <stop offset="5%" stopColor={chartTheme.profit} stopOpacity={0.35} />
+                      <stop offset="95%" stopColor={chartTheme.profit} stopOpacity={0.0} />
                     </linearGradient>
                   </defs>
-                  <CartesianGrid strokeDasharray="3 3" stroke="#2d3748" opacity={0.45} />
+                  <CartesianGrid strokeDasharray="3 3" stroke={chartTheme.border} opacity={0.45} />
                   <XAxis
                     dataKey="time"
-                    stroke="#64748b"
+                    stroke={chartTheme.textMuted}
                     fontSize={11}
                     tickLine={false}
                     axisLine={false}
                   />
                   <YAxis
-                    stroke="#64748b"
+                    stroke={chartTheme.textMuted}
                     fontSize={11}
                     tickLine={false}
                     axisLine={false}
@@ -432,11 +446,11 @@ export function Dashboard() {
                   />
                   <Tooltip
                     contentStyle={{
-                      backgroundColor: '#111827',
-                      border: '1px solid #2d3748',
+                      backgroundColor: chartTheme.bgSecondary,
+                      border: `1px solid ${chartTheme.border}`,
                       borderRadius: '10px',
                       fontSize: '12px',
-                      color: '#f8fafc',
+                      color: chartTheme.textPrimary,
                     }}
                     formatter={(value) => [
                       typeof value === 'number' ? formatCurrency(value) : String(value ?? ''),
@@ -446,11 +460,12 @@ export function Dashboard() {
                   <Area
                     type="monotone"
                     dataKey="value"
-                    stroke="#00d4aa"
+                    stroke={chartTheme.profit}
                     strokeWidth={2.2}
-                    dot={chartCurveData.length <= 3 ? { r: 4, fill: '#00d4aa', strokeWidth: 0 } : false}
+                    dot={chartCurveData.length <= 3 ? { r: 4, fill: chartTheme.profit, strokeWidth: 0 } : false}
                     fillOpacity={1}
                     fill="url(#equityGrad)"
+                    isAnimationActive={false}
                   />
                 </AreaChart>
               </ResponsiveContainer>
@@ -459,16 +474,16 @@ export function Dashboard() {
         </div>
 
         {/* Capital Allocation Donut */}
-        <div className="rounded-xl border border-[#2d3748] bg-[#1a1f2e] p-4 shadow-lg flex flex-col">
+        <div className="rounded-xl border border-border bg-bg-card p-4 shadow-lg flex flex-col">
           <div className="mb-2">
-            <h2 className="text-sm font-bold text-[#f8fafc]">Capital Allocation</h2>
-            <p className="text-xs text-[#94a3b8]">Cash vs deployed margin across segments</p>
+            <h2 className="text-sm font-bold text-text-primary">Capital Allocation</h2>
+            <p className="text-xs text-text-secondary">Cash vs deployed margin across segments</p>
           </div>
 
           {isInitialLoading ? (
             <div className="skeleton h-52 w-full rounded-lg my-auto" />
           ) : allocationData.length === 0 ? (
-            <div className="flex flex-1 items-center justify-center text-xs text-[#64748b]">
+            <div className="flex flex-1 items-center justify-center text-xs text-text-muted">
               No capital data available
             </div>
           ) : (
@@ -485,21 +500,22 @@ export function Dashboard() {
                       paddingAngle={3}
                       dataKey="value"
                       stroke="none"
+                      isAnimationActive={false}
                     >
                       {allocationData.map((entry, idx) => (
                         <Cell
                           key={entry.name}
-                          fill={ALLOCATION_COLORS[idx % ALLOCATION_COLORS.length]}
+                          fill={allocationColors[idx % allocationColors.length]}
                         />
                       ))}
                     </Pie>
                     <Tooltip
                       contentStyle={{
-                        backgroundColor: '#111827',
-                        border: '1px solid #2d3748',
+                        backgroundColor: chartTheme.bgSecondary,
+                        border: `1px solid ${chartTheme.border}`,
                         borderRadius: '10px',
                         fontSize: '12px',
-                        color: '#f8fafc',
+                        color: chartTheme.textPrimary,
                       }}
                       formatter={(value) => [
                         typeof value === 'number' ? formatCurrency(value) : String(value ?? ''),
@@ -510,7 +526,7 @@ export function Dashboard() {
                 </ResponsiveContainer>
               </div>
 
-              <div className="mt-2 space-y-2 border-t border-[#2d3748] pt-3">
+              <div className="mt-2 space-y-2 border-t border-border pt-3">
                 {allocationData.map((item, idx) => {
                   const total = allocationData.reduce((acc, x) => acc + x.value, 0) || 1;
                   const pct = (item.value / total) * 100;
@@ -520,14 +536,14 @@ export function Dashboard() {
                         <span
                           className="h-2.5 w-2.5 rounded-full"
                           style={{
-                            backgroundColor: ALLOCATION_COLORS[idx % ALLOCATION_COLORS.length],
+                            backgroundColor: allocationColors[idx % allocationColors.length],
                           }}
                         />
-                        <span className="text-[#94a3b8]">{item.name}</span>
+                        <span className="text-text-secondary">{item.name}</span>
                       </div>
-                      <div className="font-semibold text-[#f8fafc] tabular-nums">
+                      <div className="font-semibold text-text-primary tabular-nums">
                         {formatCompactCurrency(item.value)}{' '}
-                        <span className="text-[#64748b]">({pct.toFixed(1)}%)</span>
+                        <span className="text-text-muted">({pct.toFixed(1)}%)</span>
                       </div>
                     </div>
                   );
@@ -540,18 +556,21 @@ export function Dashboard() {
 
       {/* Live Open Positions Quick Strip (if any open) */}
       {openPositions.length > 0 && (
-        <div className="rounded-xl border border-[#2d3748] bg-[#1a1f2e] p-4 shadow-lg">
+        <div className="rounded-xl border border-border bg-bg-card p-4 shadow-lg">
           <div className="flex items-center justify-between mb-3">
             <div>
-              <h2 className="text-sm font-bold text-[#f8fafc] flex items-center gap-2">
-                <span className="h-2 w-2 rounded-full bg-[#00d4aa] animate-pulse-profit" />
+              <h2 className="text-sm font-bold text-text-primary flex items-center gap-2">
+                <span className="h-2 w-2 rounded-full bg-profit animate-pulse-profit" />
                 Active Running Positions ({openPositions.length})
               </h2>
-              <p className="text-xs text-[#94a3b8]">Updated every 2 seconds via live WebSocket</p>
+              <p className="text-xs text-text-secondary">Updated every 2 seconds via live WebSocket</p>
             </div>
             <Link
-              to="/auto-trader"
-              className="text-xs font-semibold text-[#4ecdc4] hover:underline"
+              to={{
+                pathname: '/auto-trader',
+                search: buildEnvSearch(location.search, activeEnv),
+              }}
+              className="text-xs font-semibold text-accent hover:underline"
             >
               Manage in AutoTrader →
             </Link>
@@ -562,19 +581,19 @@ export function Dashboard() {
               return (
                 <div
                   key={pos.id}
-                  className="rounded-xl border border-[#2d3748] bg-[#111827] p-3 hover:border-[#4ecdc4]/40 transition-colors"
+                  className="rounded-xl border border-border bg-bg-secondary p-3 hover:border-accent/40 transition-colors"
                 >
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex items-center gap-2 min-w-0">
                       <StatusBadge label={pos.position_type} />
-                      <span className="text-xs font-bold text-[#f8fafc] truncate">
+                      <span className="text-xs font-bold text-text-primary truncate">
                         {pos.symbol}
                       </span>
                     </div>
                     <StatusBadge label={pos.side} />
                   </div>
                   <div className="mt-2.5 flex items-baseline justify-between tabular-nums">
-                    <div className="text-xs text-[#94a3b8]">
+                    <div className="text-xs text-text-secondary">
                       <QtyCell
                         quantity={pos.quantity}
                         symbol={pos.symbol}
@@ -583,14 +602,14 @@ export function Dashboard() {
                         inline
                       />{' '}
                       · LTP{' '}
-                      <span className="font-semibold text-[#f8fafc]">
+                      <span className="font-semibold text-text-primary">
                         {formatCurrency(pos.current_price)}
                       </span>
                     </div>
                     <div
                       className={cn(
                         'text-sm font-bold',
-                        up ? 'text-[#00d4aa]' : 'text-[#ff6b6b]'
+                        up ? 'text-profit' : 'text-loss'
                       )}
                     >
                       {formatCurrency(pos.unrealized_pnl, true)} ({formatPercent(pos.unrealized_pnl_pct)})
@@ -607,12 +626,15 @@ export function Dashboard() {
       <div className="space-y-3">
         <div className="flex items-center justify-between">
           <div>
-            <h2 className="text-sm font-bold text-[#f8fafc]">Recent Trades (Last 10)</h2>
-            <p className="text-xs text-[#94a3b8]">Latest closed positions across Equity & F&O</p>
+            <h2 className="text-sm font-bold text-text-primary">Recent Trades (Last 10)</h2>
+            <p className="text-xs text-text-secondary">Latest closed positions across Equity & F&O</p>
           </div>
           <Link
-            to="/portfolio"
-            className="text-xs font-semibold text-[#4ecdc4] hover:underline"
+            to={{
+              pathname: '/portfolio',
+              search: buildEnvSearch(location.search, activeEnv),
+            }}
+            className="text-xs font-semibold text-accent hover:underline"
           >
             View Full Trade History →
           </Link>

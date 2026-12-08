@@ -1,6 +1,8 @@
-import { Suspense, lazy, useState } from 'react';
-import { Route, Routes, useLocation } from 'react-router-dom';
+import { Suspense, lazy, useEffect, useRef, useState } from 'react';
+import { Route, Routes, useLocation, useSearchParams } from 'react-router-dom';
 import { useWebSocket } from './hooks/useWebSocket';
+import { useStore } from './store/useStore';
+import { getEnvBadgeTitle, parseTradingEnvId } from './lib/utils';
 import { Sidebar } from './components/layout/Sidebar';
 import { Header } from './components/layout/Header';
 import { ToastContainer } from './components/common/ToastContainer';
@@ -33,11 +35,11 @@ function RouteSkeleton() {
     <div className="space-y-6">
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         {Array.from({ length: 4 }).map((_, i) => (
-          <div key={i} className="skeleton h-28 rounded-xl border border-[#2d3748]" />
+          <div key={i} className="skeleton h-28 rounded-xl border border-border" />
         ))}
       </div>
-      <div className="skeleton h-72 rounded-xl border border-[#2d3748]" />
-      <div className="skeleton h-64 rounded-xl border border-[#2d3748]" />
+      <div className="skeleton h-72 rounded-xl border border-border" />
+      <div className="skeleton h-64 rounded-xl border border-border" />
     </div>
   );
 }
@@ -81,10 +83,57 @@ export function App() {
   useWebSocket();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const location = useLocation();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const activeEnv = useStore((s) => s.activeEnv);
+  const setActiveEnv = useStore((s) => s.setActiveEnv);
   const meta = ROUTE_META[location.pathname] ?? ROUTE_META['/'];
 
+  // Keep per-tab URL ?env=... and Zustand activeEnv synchronized without fighting each other
+  const rawUrlEnv = searchParams.get('env');
+  const parsedUrlEnv = parseTradingEnvId(rawUrlEnv);
+  const prevUrlEnvRef = useRef(parsedUrlEnv);
+  const prevActiveEnvRef = useRef(activeEnv);
+
+  useEffect(() => {
+    const urlChanged = parsedUrlEnv !== prevUrlEnvRef.current;
+    const storeChanged = activeEnv !== prevActiveEnvRef.current;
+
+    if (!parsedUrlEnv) {
+      prevUrlEnvRef.current = activeEnv;
+      prevActiveEnvRef.current = activeEnv;
+      const next = new URLSearchParams(searchParams);
+      next.set('env', activeEnv);
+      setSearchParams(next, { replace: true });
+      return;
+    }
+
+    if (storeChanged && !urlChanged) {
+      prevActiveEnvRef.current = activeEnv;
+      if (parsedUrlEnv !== activeEnv) {
+        prevUrlEnvRef.current = activeEnv;
+        const next = new URLSearchParams(searchParams);
+        next.set('env', activeEnv);
+        setSearchParams(next, { replace: true });
+      }
+      return;
+    }
+
+    prevUrlEnvRef.current = parsedUrlEnv;
+    if (parsedUrlEnv !== activeEnv) {
+      prevActiveEnvRef.current = parsedUrlEnv;
+      setActiveEnv(parsedUrlEnv);
+    } else {
+      prevActiveEnvRef.current = activeEnv;
+    }
+  }, [activeEnv, parsedUrlEnv, searchParams, setActiveEnv, setSearchParams]);
+
+  // Distinct per-tab browser title so multi-tab environments are easy to identify
+  useEffect(() => {
+    document.title = `[${getEnvBadgeTitle(activeEnv)}] ${meta.title} · AlgoTrade AI`;
+  }, [activeEnv, meta.title]);
+
   return (
-    <div className="flex min-h-screen bg-[#0a0e17] text-[#f8fafc]">
+    <div className="flex min-h-screen bg-bg-primary text-text-primary">
       <Sidebar
         mobileOpen={mobileMenuOpen}
         onCloseMobile={() => setMobileMenuOpen(false)}

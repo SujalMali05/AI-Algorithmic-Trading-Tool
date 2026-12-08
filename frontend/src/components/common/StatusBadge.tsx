@@ -13,12 +13,12 @@ interface StatusBadgeProps {
 }
 
 const VARIANT_CLASSES: Record<BadgeVariant, string> = {
-  profit: 'bg-[#00d4aa]/15 text-[#00d4aa] border-[#00d4aa]/35',
-  loss: 'bg-[#ff6b6b]/15 text-[#ff6b6b] border-[#ff6b6b]/35',
-  warning: 'bg-[#ffd93d]/15 text-[#ffd93d] border-[#ffd93d]/35',
-  accent: 'bg-[#4ecdc4]/15 text-[#4ecdc4] border-[#4ecdc4]/35',
-  purple: 'bg-indigo-500/15 text-indigo-300 border-indigo-400/35',
-  neutral: 'bg-[#242b3d] text-[#94a3b8] border-[#2d3748]',
+  profit: 'bg-profit/15 text-profit border-profit/35',
+  loss: 'bg-loss/15 text-loss border-loss/35',
+  warning: 'bg-warning/15 text-warning border-warning/35',
+  accent: 'bg-accent/15 text-accent border-accent/35',
+  purple: 'bg-indigo-500/12 text-indigo-700 dark:text-indigo-300 border-indigo-500/35 dark:border-indigo-400/35',
+  neutral: 'bg-bg-hover text-text-secondary border-border',
 };
 
 export function StatusBadge({
@@ -45,12 +45,12 @@ export function StatusBadge({
           className={cn(
             'h-1.5 w-1.5 rounded-full animate-pulse',
             resolvedVariant === 'profit'
-              ? 'bg-[#00d4aa]'
+              ? 'bg-profit'
               : resolvedVariant === 'loss'
-                ? 'bg-[#ff6b6b]'
+                ? 'bg-loss'
                 : resolvedVariant === 'warning'
-                  ? 'bg-[#ffd93d]'
-                  : 'bg-[#4ecdc4]'
+                  ? 'bg-warning'
+                  : 'bg-accent'
           )}
         />
       )}

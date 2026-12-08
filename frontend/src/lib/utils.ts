@@ -1,4 +1,36 @@
-import type { TimePeriodFilter, TradeEventFilter, SegmentFilter } from '../types/trading';
+import type {
+  TimePeriodFilter,
+  TradeEventFilter,
+  SegmentFilter,
+  TradingEnvId,
+} from '../types/trading';
+
+const VALID_ENV_IDS = new Set<TradingEnvId>(['main', '10k', '20k', '30k']);
+
+export function parseTradingEnvId(raw: unknown): TradingEnvId | null {
+  if (typeof raw !== 'string') return null;
+  const norm = raw.trim().toLowerCase() as TradingEnvId;
+  return VALID_ENV_IDS.has(norm) ? norm : null;
+}
+
+export function buildEnvSearch(currentSearch: string, envId: TradingEnvId): string {
+  const params = new URLSearchParams(currentSearch);
+  params.set('env', envId);
+  return `?${params.toString()}`;
+}
+
+export function getEnvBadgeTitle(envId: TradingEnvId): string {
+  switch (envId) {
+    case '10k':
+      return '₹10K';
+    case '20k':
+      return '₹20K';
+    case '30k':
+      return '₹30K';
+    default:
+      return 'MAIN';
+  }
+}
 
 export type BadgeVariant =
   | 'profit'

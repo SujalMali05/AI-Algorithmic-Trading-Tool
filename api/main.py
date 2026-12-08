@@ -12,9 +12,10 @@ import logging
 import math
 import re
 import threading
+import time
 from typing import Any, Dict, List, Optional, Tuple
 
-from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -57,6 +58,7 @@ from api.schemas import (
     StockAnalysisResponse,
     StockCandlesResponse,
     StockPriceResponse,
+    TradingEnvironmentSummary,
 )
 from api.ws_manager import ConnectionManager
 
@@ -113,57 +115,80 @@ paper_trader: Any = None
 data_fetcher: Any = None
 broker: Any = None
 
+_env_bots: Dict[str, Any] = {}
+_env_pts: Dict[str, Any] = {}
+_env_locks: Dict[str, threading.Lock] = {}
+
 _init_lock = threading.Lock()
 _bot_lock = threading.Lock()
 ws_manager = ConnectionManager()
 _ws_broadcast_task: Optional[asyncio.Task] = None
 
+VALID_ENV_IDS = ("main", "10k", "20k", "30k")
 
-def _initialize_singletons() -> None:
-    """Thread-safe lazy initialization of trading engine singletons."""
+
+def _resolve_env_id(env: Optional[str] = None, x_trading_env: Optional[str] = None) -> str:
+    raw = (env or x_trading_env or "main").strip().lower()
+    if raw in VALID_ENV_IDS:
+        return raw
+    return "main"
+
+
+def _get_env_id(
+    env: Optional[str] = Query(default=None, description="Trading environment: main, 10k, 20k, or 30k"),
+    x_trading_env: Optional[str] = Header(default=None, alias="X-Trading-Env"),
+) -> str:
+    return _resolve_env_id(env=env, x_trading_env=x_trading_env)
+
+
+def _get_env_lock(env_id: str) -> threading.Lock:
+    eid = _resolve_env_id(env_id)
+    with _init_lock:
+        if eid not in _env_locks:
+            _env_locks[eid] = threading.Lock()
+        return _env_locks[eid]
+
+
+def _initialize_singletons(env_id: str = "main") -> None:
+    """Thread-safe lazy initialization of shared data/broker and per-environment trading engines."""
     global auto_trader, paper_trader, data_fetcher, broker
+    eid = _resolve_env_id(env_id)
 
     if (
-        auto_trader is not None
-        and paper_trader is not None
+        eid in _env_bots
+        and eid in _env_pts
         and data_fetcher is not None
         and broker is not None
     ):
         return
 
     with _init_lock:
-        if auto_trader is None:
-            from core.auto_trader import AutoTrader
-
-            auto_trader = AutoTrader()
-
-        if paper_trader is None:
-            if hasattr(auto_trader, "paper_trader") and auto_trader.paper_trader is not None:
-                paper_trader = auto_trader.paper_trader
-            else:
-                from config.settings import PAPER_TRADING_CAPITAL
-                from core.paper_trader import PaperTrader
-
-                paper_trader = PaperTrader(initial_capital=PAPER_TRADING_CAPITAL)
-
         if data_fetcher is None:
-            if hasattr(auto_trader, "fetcher") and auto_trader.fetcher is not None:
-                data_fetcher = auto_trader.fetcher
-            else:
-                from core.data_fetcher import DataFetcher
-
-                data_fetcher = DataFetcher()
+            from core.data_fetcher import DataFetcher
+            data_fetcher = DataFetcher()
 
         if broker is None:
             from core.broker_angelone import get_angelone_broker
-
             broker = get_angelone_broker()
 
+        if eid not in _env_bots:
+            from core.auto_trader import AutoTrader
+            bot_inst = AutoTrader(env_id=eid, fetcher=data_fetcher)
+            _env_bots[eid] = bot_inst
+            _env_pts[eid] = bot_inst.paper_trader
+            if eid == "main":
+                auto_trader = bot_inst
+                paper_trader = bot_inst.paper_trader
 
-def _get_singletons() -> Tuple[Any, Any, Any, Any]:
-    """Return initialized (auto_trader, paper_trader, data_fetcher, broker)."""
-    _initialize_singletons()
-    return auto_trader, paper_trader, data_fetcher, broker
+        if eid not in _env_locks:
+            _env_locks[eid] = threading.Lock()
+
+
+def _get_singletons(env_id: str = "main") -> Tuple[Any, Any, Any, Any]:
+    """Return initialized (auto_trader, paper_trader, data_fetcher, broker) for env_id."""
+    eid = _resolve_env_id(env_id)
+    _initialize_singletons(eid)
+    return _env_bots[eid], _env_pts[eid], data_fetcher, broker
 
 
 # ════════════════════════════════════════════════════════
@@ -493,10 +518,12 @@ def _serialize_bot_status(bot: Any) -> BotStatusResponse:
     )
 
 
-def _build_portfolio_snapshot_readonly(pt: Any) -> Tuple[Dict[str, Any], List[Dict[str, Any]], int]:
+def _build_portfolio_snapshot_readonly(
+    pt: Any, serialize_open: bool = True
+) -> Tuple[Dict[str, Any], List[Dict[str, Any]], int]:
     """
     Compute live portfolio snapshot WITHOUT writing rows to portfolio_history.
-    Used by the 2-second WebSocket broadcast loop so SQLite history isn't bloated.
+    Used by read endpoints and the 2-second WebSocket broadcast loop so SQLite history isn't bloated.
     Returns (snapshot_dict, serialized_open_positions, closed_count).
     """
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -561,7 +588,7 @@ def _build_portfolio_snapshot_readonly(pt: Any) -> Tuple[Dict[str, Any], List[Di
         max_drawdown=max_drawdown,
     ).model_dump()
 
-    open_serialized = [_serialize_position(p) for p in open_pos]
+    open_serialized = [_serialize_position(p) for p in open_pos] if serialize_open else []
     return snap, open_serialized, num_closed
 
 
@@ -583,67 +610,162 @@ def _enrich_quote_with_prev_close(
 
     if price > 0 and source == "AngelOne SmartAPI" and change == 0.0:
         try:
-            df_daily = fetcher.get_stock_data(canonical_symbol, period="5d", interval="1d")
-            if df_daily is not None and not df_daily.empty and "Close" in df_daily.columns:
-                today_ist = datetime.now(IST).date()
-                prev_close: Optional[float] = None
-                for idx_ts, row in df_daily.iterrows():
-                    bar_date = idx_ts.date() if hasattr(idx_ts, "date") else pd.to_datetime(idx_ts).date()
-                    if bar_date < today_ist:
-                        val = _finite_float(row["Close"])
-                        if val > 0:
-                            prev_close = val
-                if prev_close is None and len(df_daily) >= 2:
-                    prev_close = _finite_float(df_daily["Close"].iloc[-2])
+            today_ist = datetime.now(IST).date()
+            today_key = today_ist.isoformat()
+            prev_close: Optional[float] = None
+            with _prev_close_lock:
+                c_entry = _prev_close_cache.get(canonical_symbol)
+                if c_entry and c_entry[0] == today_key and c_entry[1] > 0:
+                    prev_close = c_entry[1]
 
-                if prev_close and prev_close > 0:
-                    chg = round(price - prev_close, 4)
-                    chg_pct = round((chg / prev_close) * 100, 2)
-                    quote = dict(quote)
-                    quote["change"] = chg
-                    quote["change_pct"] = chg_pct
+            if prev_close is None:
+                df_daily = fetcher.get_stock_data(canonical_symbol, period="5d", interval="1d")
+                if df_daily is not None and not df_daily.empty and "Close" in df_daily.columns:
+                    for idx_ts, row in df_daily.iterrows():
+                        bar_date = idx_ts.date() if hasattr(idx_ts, "date") else pd.to_datetime(idx_ts).date()
+                        if bar_date < today_ist:
+                            val = _finite_float(row["Close"])
+                            if val > 0:
+                                prev_close = val
+                    if prev_close is None and len(df_daily) >= 2:
+                        prev_close = _finite_float(df_daily["Close"].iloc[-2])
+                    if prev_close and prev_close > 0:
+                        with _prev_close_lock:
+                            _prev_close_cache[canonical_symbol] = (today_key, prev_close)
+
+            if prev_close and prev_close > 0:
+                chg = round(price - prev_close, 4)
+                chg_pct = round((chg / prev_close) * 100, 2)
+                quote = dict(quote)
+                quote["change"] = chg
+                quote["change_pct"] = chg_pct
         except Exception as exc:
             logger.debug("Previous close enrichment skipped for %s: %s", canonical_symbol, exc)
 
     return quote
 
 
-def _collect_live_ws_messages() -> List[Dict[str, Any]]:
-    """Build the 5 WebSocket messages off the event loop cleanly."""
-    bot, pt, _, brk = _get_singletons()
+_env_summary_lock = threading.Lock()
+_env_summary_cache: Tuple[float, Optional[List[Dict[str, Any]]]] = (0.0, None)
+_indices_lock = threading.Lock()
+_indices_cache: Tuple[float, Optional[MarketIndicesResponse]] = (0.0, None)
+_indices_refreshing: bool = False
+_prev_close_lock = threading.Lock()
+_prev_close_cache: Dict[str, Tuple[str, float]] = {}
 
-    portfolio_data, open_positions, closed_count = _build_portfolio_snapshot_readonly(pt)
-    bot_status_data = _serialize_bot_status(bot).model_dump()
-    logs_data = [
-        BotLogEntry(
-            time=str(entry.get("time", "")),
-            level=str(entry.get("level", "INFO")),
-            message=str(entry.get("message", "")),
-        ).model_dump()
-        for entry in bot.get_logs(limit=20)
-    ]
-    ticks_data = brk.get_all_live_ticks()
 
-    return [
-        {"type": "portfolio", "data": portfolio_data},
-        {"type": "positions", "data": {"open": open_positions, "closed_count": closed_count}},
-        {"type": "bot_status", "data": bot_status_data},
-        {"type": "logs", "data": logs_data},
-        {"type": "ticks", "data": ticks_data},
+def _invalidate_env_summary_cache() -> None:
+    global _env_summary_cache
+    with _env_summary_lock:
+        _env_summary_cache = (0.0, None)
+
+
+def _build_environments_summary(force: bool = False) -> List[Dict[str, Any]]:
+    """Build live comparative summary across all configured paper environments (cached 2.5s)."""
+    global _env_summary_cache
+    import time as _time
+
+    now_ts = _time.time()
+    if not force:
+        with _env_summary_lock:
+            cached_ts, cached_val = _env_summary_cache
+            if cached_val is not None and (now_ts - cached_ts < 2.5):
+                return cached_val
+
+    summaries: List[Dict[str, Any]] = []
+    for eid in VALID_ENV_IDS:
+        bot, pt, _, _ = _get_singletons(eid)
+        snap, _, closed_count = _build_portfolio_snapshot_readonly(pt, serialize_open=False)
+        spec = getattr(bot, "env_spec", {}) or {}
+        summaries.append(
+            TradingEnvironmentSummary(
+                id=eid,
+                label=str(spec.get("label", eid)),
+                short_label=str(spec.get("short_label", eid)),
+                initial_capital=_finite_float(snap.get("initial_capital"), ndigits=2),
+                total_value=_finite_float(snap.get("total_value"), ndigits=2),
+                cash=_finite_float(snap.get("cash"), ndigits=2),
+                total_pnl=_finite_float(snap.get("total_pnl"), ndigits=2),
+                total_pnl_pct=_finite_float(snap.get("total_pnl_pct"), ndigits=2),
+                num_open_positions=int(snap.get("num_open_positions", 0)),
+                num_closed_trades=int(closed_count),
+                win_rate=_finite_float(snap.get("win_rate"), ndigits=2),
+                bot_running=bool(bot.is_running),
+                cycles=int(getattr(bot, "_cycle_count", 0)),
+                daily_trades=int(getattr(bot, "_daily_trades_count", 0)),
+                min_grade=str(getattr(bot.config, "min_grade", "A")),
+                timeframe=str(getattr(bot.config, "timeframe", "5m")),
+                lots_per_fno_trade=int(getattr(bot.config, "lots_per_fno_trade", 1)),
+                mis_leverage=int(getattr(bot.config, "mis_leverage", 1)),
+            ).model_dump()
+        )
+
+    with _env_summary_lock:
+        _env_summary_cache = (_time.time(), summaries)
+    return summaries
+
+
+def _collect_live_ws_messages(
+    active_envs: Optional[List[str]] = None,
+    include_environments: bool = True,
+) -> Tuple[Dict[str, List[Dict[str, Any]]], List[Dict[str, Any]]]:
+    """
+    Build per-environment WebSocket messages + shared messages (ticks & environments summary)
+    off the event loop cleanly.
+    """
+    envs = active_envs if active_envs else ["main"]
+    per_env: Dict[str, List[Dict[str, Any]]] = {}
+    _, _, _, brk = _get_singletons("main")
+
+    for eid in envs:
+        bot, pt, _, _ = _get_singletons(eid)
+        portfolio_data, open_positions, closed_count = _build_portfolio_snapshot_readonly(pt)
+        bot_status_data = _serialize_bot_status(bot).model_dump()
+        logs_data = [
+            BotLogEntry(
+                time=str(entry.get("time", "")),
+                level=str(entry.get("level", "INFO")),
+                message=str(entry.get("message", "")),
+            ).model_dump()
+            for entry in bot.get_logs(limit=20)
+        ]
+        per_env[eid] = [
+            {"type": "positions", "data": {"open": open_positions, "closed_count": closed_count}},
+            {"type": "portfolio", "data": portfolio_data},
+            {"type": "bot_status", "data": bot_status_data},
+            {"type": "logs", "data": logs_data},
+        ]
+
+    shared: List[Dict[str, Any]] = [
+        {"type": "ticks", "data": brk.get_all_live_ticks()},
     ]
+    if include_environments:
+        shared.append({"type": "environments", "data": _build_environments_summary()})
+    return per_env, shared
 
 
 async def _ws_broadcast_loop() -> None:
     """Broadcast live trading engine snapshots to all WebSocket clients every 2 seconds."""
     logger.info("WebSocket live broadcast loop started (interval=2.0s)")
+    tick_idx = 0
     try:
         while True:
             await asyncio.sleep(2.0)
             if ws_manager.connection_count <= 0:
                 continue
             try:
-                messages = await asyncio.to_thread(_collect_live_ws_messages)
-                for msg in messages:
+                tick_idx += 1
+                include_envs = (tick_idx % 3 == 1)
+                active_envs = ws_manager.get_active_envs()
+                per_env, shared = await asyncio.to_thread(
+                    _collect_live_ws_messages, active_envs, include_envs
+                )
+                for eid, env_msgs in per_env.items():
+                    for msg in env_msgs:
+                        if ws_manager.connection_count <= 0:
+                            break
+                        await ws_manager.broadcast(msg, env_id=eid)
+                for msg in shared:
                     if ws_manager.connection_count <= 0:
                         break
                     await ws_manager.broadcast(msg)
@@ -689,11 +811,12 @@ async def lifespan(app: FastAPI):
                 await _ws_broadcast_task
             _ws_broadcast_task = None
 
-        if auto_trader is not None and getattr(auto_trader, "is_running", False):
-            try:
-                await asyncio.to_thread(auto_trader.stop)
-            except Exception as exc:
-                logger.warning("Error stopping AutoTrader during shutdown: %s", exc)
+        for eid, bot_inst in list(_env_bots.items()):
+            if bot_inst is not None and getattr(bot_inst, "is_running", False):
+                try:
+                    await asyncio.to_thread(bot_inst.stop)
+                except Exception as exc:
+                    logger.warning("Error stopping AutoTrader(%s) during shutdown: %s", eid, exc)
 
         if broker is not None:
             try:
@@ -728,38 +851,25 @@ app.add_middleware(
 # ════════════════════════════════════════════════════════
 
 
-@app.get("/api/portfolio", response_model=PortfolioSnapshotResponse, tags=["Portfolio"])
-async def get_portfolio() -> PortfolioSnapshotResponse:
-    """Return current portfolio valuation, P&L breakdown, win rate, and drawdown."""
+@app.get("/api/environments", response_model=List[TradingEnvironmentSummary], tags=["Portfolio"])
+async def list_trading_environments() -> List[Dict[str, Any]]:
+    """Return live comparative stats & running state across all 3 paper trading environments."""
     try:
-        _, pt, _, _ = _get_singletons()
+        return await asyncio.to_thread(_build_environments_summary)
+    except Exception as exc:
+        logger.exception("Failed to list trading environments: %s", exc)
+        raise HTTPException(status_code=500, detail="Failed to list trading environments")
+
+
+@app.get("/api/portfolio", response_model=PortfolioSnapshotResponse, tags=["Portfolio"])
+async def get_portfolio(env_id: str = Depends(_get_env_id)) -> PortfolioSnapshotResponse:
+    """Return current portfolio valuation, P&L breakdown, win rate, and drawdown (read-only)."""
+    try:
+        _, pt, _, _ = _get_singletons(env_id)
 
         def _fetch() -> PortfolioSnapshotResponse:
-            snap = pt.get_portfolio_snapshot()
-            init_cap = _finite_float(
-                pt._get_setting("initial_capital", str(pt.initial_capital)),
-                default=float(pt.initial_capital),
-            )
-            cash_val = _finite_float(snap.cash, ndigits=2)
-            total_val = _finite_float(snap.total_value, ndigits=2)
-            market_val = round(total_val - cash_val, 2)
-            return PortfolioSnapshotResponse(
-                timestamp=str(snap.timestamp),
-                total_value=total_val,
-                cash=cash_val,
-                invested=_finite_float(snap.invested, ndigits=2),
-                market_value=market_val,
-                unrealized_pnl=_finite_float(snap.unrealized_pnl, ndigits=2),
-                realized_pnl=_finite_float(snap.realized_pnl, ndigits=2),
-                total_pnl=_finite_float(snap.total_pnl, ndigits=2),
-                total_pnl_pct=_finite_float(snap.total_pnl_pct, ndigits=2),
-                initial_capital=round(init_cap, 2),
-                num_open_positions=int(snap.num_open_positions),
-                num_closed_trades=int(snap.num_closed_trades),
-                win_rate=_finite_float(snap.win_rate, ndigits=2),
-                avg_r_multiple=_finite_float(snap.avg_r_multiple, ndigits=2),
-                max_drawdown=_finite_float(snap.max_drawdown, ndigits=2),
-            )
+            snap_dict, _, _ = _build_portfolio_snapshot_readonly(pt, serialize_open=False)
+            return PortfolioSnapshotResponse(**snap_dict)
 
         return await asyncio.to_thread(_fetch)
     except HTTPException:
@@ -770,10 +880,10 @@ async def get_portfolio() -> PortfolioSnapshotResponse:
 
 
 @app.get("/api/positions/open", response_model=List[PositionResponse], tags=["Positions"])
-async def get_open_positions() -> List[Dict[str, Any]]:
+async def get_open_positions(env_id: str = Depends(_get_env_id)) -> List[Dict[str, Any]]:
     """Return all currently open and partially closed positions with parsed metadata."""
     try:
-        _, pt, _, _ = _get_singletons()
+        _, pt, _, _ = _get_singletons(env_id)
 
         def _fetch() -> List[Dict[str, Any]]:
             positions = pt.get_open_positions()
@@ -789,11 +899,12 @@ async def get_open_positions() -> List[Dict[str, Any]]:
 
 @app.get("/api/positions/closed", response_model=List[PositionResponse], tags=["Positions"])
 async def get_closed_positions(
-    limit: int = Query(default=50, ge=1, le=1000, description="Maximum closed positions to return")
+    limit: int = Query(default=50, ge=1, le=1000, description="Maximum closed positions to return"),
+    env_id: str = Depends(_get_env_id),
 ) -> List[Dict[str, Any]]:
     """Return recently closed positions with parsed metadata and R-multiples."""
     try:
-        _, pt, _, _ = _get_singletons()
+        _, pt, _, _ = _get_singletons(env_id)
 
         def _fetch() -> List[Dict[str, Any]]:
             positions = pt.get_closed_positions(limit=limit)
@@ -809,11 +920,12 @@ async def get_closed_positions(
 
 @app.get("/api/orders", response_model=List[OrderResponse], tags=["Orders"])
 async def get_orders(
-    limit: int = Query(default=100, ge=1, le=1000, description="Maximum orders to return")
+    limit: int = Query(default=100, ge=1, le=1000, description="Maximum orders to return"),
+    env_id: str = Depends(_get_env_id),
 ) -> List[Dict[str, Any]]:
     """Return recent orders (most recent first)."""
     try:
-        _, pt, _, _ = _get_singletons()
+        _, pt, _, _ = _get_singletons(env_id)
 
         def _fetch() -> List[Dict[str, Any]]:
             orders = pt.get_orders(limit=limit)
@@ -828,10 +940,10 @@ async def get_orders(
 
 
 @app.get("/api/stats", response_model=PerformanceStatsResponse, tags=["Analytics"])
-async def get_performance_stats() -> Dict[str, Any]:
+async def get_performance_stats(env_id: str = Depends(_get_env_id)) -> Dict[str, Any]:
     """Return comprehensive portfolio performance statistics."""
     try:
-        _, pt, _, _ = _get_singletons()
+        _, pt, _, _ = _get_singletons(env_id)
         stats = await asyncio.to_thread(pt.get_performance_stats)
         for key in (
             "total_pnl",
@@ -862,36 +974,62 @@ async def get_performance_stats() -> Dict[str, Any]:
 
 
 @app.get("/api/equity-curve", response_model=List[EquityCurvePoint], tags=["Analytics"])
-async def get_equity_curve() -> List[Dict[str, Any]]:
-    """Return historical portfolio value and drawdown curve points."""
+async def get_equity_curve(
+    max_points: int = Query(default=300, ge=50, le=5000, description="Maximum points returned (preserves peaks & drawdowns)"),
+    env_id: str = Depends(_get_env_id),
+) -> List[Dict[str, Any]]:
+    """Return historical portfolio value and drawdown curve points (downsampled cleanly for fast chart rendering)."""
     try:
-        _, pt, _, _ = _get_singletons()
+        _, pt, _, _ = _get_singletons(env_id)
 
         def _fetch() -> List[Dict[str, Any]]:
             df = pt.get_equity_curve()
             if df is None or df.empty:
                 return []
-            points: List[Dict[str, Any]] = []
-            for _, row in df.iterrows():
-                ts_val = row.get("timestamp", "")
-                if hasattr(ts_val, "strftime"):
-                    ts_str = ts_val.strftime("%Y-%m-%d %H:%M:%S")
-                else:
-                    ts_str = str(ts_val)
-                points.append(
-                    EquityCurvePoint(
-                        timestamp=ts_str,
-                        total_value=_finite_float(row.get("total_value"), ndigits=2),
-                        cash=_finite_float(row.get("cash"), ndigits=2),
-                        invested=_finite_float(row.get("invested"), ndigits=2),
-                        unrealized_pnl=_finite_float(row.get("unrealized_pnl"), ndigits=2),
-                        realized_pnl=_finite_float(row.get("realized_pnl"), ndigits=2),
-                        peak=_finite_float(row.get("peak"), ndigits=2),
-                        drawdown=_finite_float(row.get("drawdown"), ndigits=2),
-                        drawdown_pct=_finite_float(row.get("drawdown_pct"), ndigits=2),
-                    ).model_dump()
+
+            n = len(df)
+            if n > max_points:
+                num_buckets = max(1, (max_points - 2) // 2)
+                inner_start = 1
+                inner_end = n - 1
+                span = inner_end - inner_start
+                keep_idx = {0, n - 1}
+                tot_vals = df["total_value"].to_numpy()
+                for b in range(num_buckets):
+                    lo = inner_start + (b * span) // num_buckets
+                    hi = inner_start + ((b + 1) * span) // num_buckets
+                    if hi <= lo:
+                        continue
+                    seg = tot_vals[lo:hi]
+                    keep_idx.add(lo + int(seg.argmin()))
+                    keep_idx.add(lo + int(seg.argmax()))
+                df = df.iloc[sorted(keep_idx)]
+
+            ts_col = df["timestamp"].dt.strftime("%Y-%m-%d %H:%M:%S") if hasattr(df["timestamp"], "dt") else df["timestamp"].astype(str)
+            return [
+                {
+                    "timestamp": str(ts),
+                    "total_value": round(_finite_float(tv), 2),
+                    "cash": round(_finite_float(ca), 2),
+                    "invested": round(_finite_float(iv), 2),
+                    "unrealized_pnl": round(_finite_float(up), 2),
+                    "realized_pnl": round(_finite_float(rp), 2),
+                    "peak": round(_finite_float(pk), 2),
+                    "drawdown": round(_finite_float(dd), 2),
+                    "drawdown_pct": round(_finite_float(dp), 2),
+                }
+                for ts, tv, ca, iv, up, rp, pk, dd, dp in zip(
+                    ts_col,
+                    df["total_value"],
+                    df["cash"],
+                    df["invested"],
+                    df["unrealized_pnl"],
+                    df["realized_pnl"],
+                    df["peak"],
+                    df["drawdown"],
+                    df["drawdown_pct"],
                 )
-            return points
+            ]
 
         return await asyncio.to_thread(_fetch)
     except HTTPException:
@@ -907,10 +1045,10 @@ async def get_equity_curve() -> List[Dict[str, Any]]:
 
 
 @app.get("/api/bot/status", response_model=BotStatusResponse, tags=["Bot"])
-async def get_bot_status() -> BotStatusResponse:
+async def get_bot_status(env_id: str = Depends(_get_env_id)) -> BotStatusResponse:
     """Return AutoTrader execution state, market session, and configuration."""
     try:
-        bot, _, _, _ = _get_singletons()
+        bot, _, _, _ = _get_singletons(env_id)
         return await asyncio.to_thread(_serialize_bot_status, bot)
     except HTTPException:
         raise
@@ -920,25 +1058,27 @@ async def get_bot_status() -> BotStatusResponse:
 
 
 @app.post("/api/bot/start", response_model=BotActionResponse, tags=["Bot"])
-async def start_bot() -> BotActionResponse:
+async def start_bot(env_id: str = Depends(_get_env_id)) -> BotActionResponse:
     """Start the AutoTrader background scanning thread."""
     try:
-        bot, _, _, _ = _get_singletons()
+        bot, _, _, _ = _get_singletons(env_id)
+        env_lock = _get_env_lock(env_id)
 
         def _start() -> BotActionResponse:
-            with _bot_lock:
+            with env_lock:
                 already_running = bool(bot.is_running)
                 if not already_running:
                     bot.start()
+                    _invalidate_env_summary_cache()
                 status_obj = _serialize_bot_status(bot)
                 if already_running:
-                    act_status, msg = "already_running", "Auto-Trader is already running."
+                    act_status, msg = "already_running", f"Auto-Trader ({env_id}) is already running."
                 elif status_obj.running:
-                    act_status, msg = "started", "Auto-Trader started."
+                    act_status, msg = "started", f"Auto-Trader ({bot.env_spec.get('label', env_id)}) started."
                 else:
                     raise HTTPException(
                         status_code=409,
-                        detail="Auto-Trader is already running in another server process (e.g. Streamlit on 8501). Stop it there first to prevent duplicate trades.",
+                        detail=f"Auto-Trader ({env_id}) is already running in another server process (e.g. Streamlit on 8501). Stop it there first to prevent duplicate trades.",
                     )
                 return BotActionResponse(
                     status=act_status,
@@ -956,18 +1096,21 @@ async def start_bot() -> BotActionResponse:
 
 
 @app.post("/api/bot/stop", response_model=BotActionResponse, tags=["Bot"])
-async def stop_bot() -> BotActionResponse:
+async def stop_bot(env_id: str = Depends(_get_env_id)) -> BotActionResponse:
     """Stop the AutoTrader background scanning thread."""
     try:
-        bot, _, _, _ = _get_singletons()
+        bot, _, _, _ = _get_singletons(env_id)
+        env_lock = _get_env_lock(env_id)
 
         def _stop() -> BotActionResponse:
-            with _bot_lock:
+            with env_lock:
                 was_running = bool(bot.is_running)
                 if was_running:
                     bot.stop()
+                    _invalidate_env_summary_cache()
                 status_obj = _serialize_bot_status(bot)
-                msg = "Auto-Trader stopped." if was_running else "Auto-Trader is already stopped."
+                lbl = bot.env_spec.get("label", env_id)
+                msg = f"Auto-Trader ({lbl}) stopped." if was_running else f"Auto-Trader ({lbl}) is already stopped."
                 return BotActionResponse(
                     status="stopped" if was_running else "already_stopped",
                     message=msg,
@@ -984,13 +1127,14 @@ async def stop_bot() -> BotActionResponse:
 
 
 @app.post("/api/bot/scan", response_model=BotScanResponse, tags=["Bot"])
-async def run_bot_scan() -> BotScanResponse:
+async def run_bot_scan(env_id: str = Depends(_get_env_id)) -> BotScanResponse:
     """Trigger one manual AutoTrader scan & position management cycle."""
     try:
-        bot, _, _, _ = _get_singletons()
+        bot, _, _, _ = _get_singletons(env_id)
+        env_lock = _get_env_lock(env_id)
 
         def _scan() -> BotScanResponse:
-            with _bot_lock:
+            with env_lock:
                 result = bot.run_cycle() or {}
                 status_obj = _serialize_bot_status(bot)
                 return BotScanResponse(
@@ -1009,16 +1153,20 @@ async def run_bot_scan() -> BotScanResponse:
 
 
 @app.put("/api/bot/config", response_model=BotConfigUpdateResponse, tags=["Bot"])
-async def update_bot_config(payload: AutoTraderConfigUpdate) -> BotConfigUpdateResponse:
+async def update_bot_config(
+    payload: AutoTraderConfigUpdate,
+    env_id: str = Depends(_get_env_id),
+) -> BotConfigUpdateResponse:
     """Update AutoTrader configuration permanently (supports partial or full updates)."""
     try:
         from core.auto_trader import ALL_TRADING_CATEGORIES, AutoTraderConfig
 
-        bot, _, _, _ = _get_singletons()
+        bot, _, _, _ = _get_singletons(env_id)
+        env_lock = _get_env_lock(env_id)
         updates = payload.model_dump(exclude_unset=True)
 
         def _apply_update() -> BotConfigUpdateResponse:
-            with _bot_lock:
+            with env_lock:
                 merged = asdict(bot.config)
                 merged.update(updates)
 
@@ -1075,11 +1223,12 @@ async def update_bot_config(payload: AutoTraderConfigUpdate) -> BotConfigUpdateR
 
 @app.get("/api/bot/logs", response_model=List[BotLogEntry], tags=["Bot"])
 async def get_bot_logs(
-    limit: int = Query(default=50, ge=1, le=500, description="Maximum log entries to return")
+    limit: int = Query(default=50, ge=1, le=500, description="Maximum log entries to return"),
+    env_id: str = Depends(_get_env_id),
 ) -> List[BotLogEntry]:
     """Return latest AutoTrader engine log entries."""
     try:
-        bot, _, _, _ = _get_singletons()
+        bot, _, _, _ = _get_singletons(env_id)
 
         def _fetch() -> List[BotLogEntry]:
             return [
@@ -1100,13 +1249,14 @@ async def get_bot_logs(
 
 
 @app.delete("/api/bot/logs", response_model=ActionResponse, tags=["Bot"])
-async def clear_bot_logs() -> ActionResponse:
+async def clear_bot_logs(env_id: str = Depends(_get_env_id)) -> ActionResponse:
     """Clear stored AutoTrader engine logs."""
     try:
-        bot, _, _, _ = _get_singletons()
+        bot, _, _, _ = _get_singletons(env_id)
+        env_lock = _get_env_lock(env_id)
 
         def _clear() -> ActionResponse:
-            with _bot_lock:
+            with env_lock:
                 bot.clear_logs()
             return ActionResponse(status="ok", message="Auto-Trader logs cleared.")
 
@@ -1242,7 +1392,7 @@ async def get_market_indices() -> MarketIndicesResponse:
                     error=str(exc),
                 )
 
-        def _fetch_all() -> MarketIndicesResponse:
+        def _refresh_sync() -> MarketIndicesResponse:
             quotes: Dict[str, IndexQuote] = {}
             with ThreadPoolExecutor(max_workers=4) as executor:
                 futures = [
@@ -1252,7 +1402,34 @@ async def get_market_indices() -> MarketIndicesResponse:
                 for fut in futures:
                     k, quote = fut.result()
                     quotes[k] = quote
-            return MarketIndicesResponse(**quotes)
+            res = MarketIndicesResponse(**quotes)
+            with _indices_lock:
+                _indices_cache = (time.time(), res)
+            return res
+
+        def _fetch_all() -> MarketIndicesResponse:
+            import time as _time
+            global _indices_cache, _indices_refreshing
+            now_mono = _time.time()
+            with _indices_lock:
+                c_ts, c_val = _indices_cache
+                age = now_mono - c_ts
+                if c_val is not None and age < 8.0:
+                    return c_val
+                if c_val is not None and age < 45.0:
+                    # Stale-while-revalidate: return cached immediately while 1 thread refreshes asynchronously
+                    if not _indices_refreshing:
+                        _indices_refreshing = True
+                        def _bg():
+                            global _indices_refreshing
+                            try:
+                                _refresh_sync()
+                            finally:
+                                with _indices_lock:
+                                    _indices_refreshing = False
+                        threading.Thread(target=_bg, daemon=True).start()
+                    return c_val
+            return _refresh_sync()
 
         return await asyncio.to_thread(_fetch_all)
     except HTTPException:
@@ -1376,10 +1553,13 @@ async def get_stock_candles(
 
 
 @app.post("/api/orders", response_model=OrderResponse, tags=["Orders"])
-async def place_manual_order(payload: ManualOrderRequest) -> Dict[str, Any]:
+async def place_manual_order(
+    payload: ManualOrderRequest,
+    env_id: str = Depends(_get_env_id),
+) -> Dict[str, Any]:
     """Place a manual paper trading order persisted in SQLite via PaperTrader."""
     try:
-        _, pt, fetcher, _ = _get_singletons()
+        _, pt, fetcher, _ = _get_singletons(env_id)
         canonical_sym = _resolve_market_symbol(payload.symbol)
 
         def _execute() -> Dict[str, Any]:
@@ -1423,11 +1603,12 @@ async def place_manual_order(payload: ManualOrderRequest) -> Dict[str, Any]:
 async def close_paper_position(
     position_id: int,
     payload: Optional[ClosePositionRequest] = None,
+    env_id: str = Depends(_get_env_id),
 ) -> ClosePositionResponse:
     """Close (or partially close) an open paper position at live LTP or given exit_price."""
     req = payload or ClosePositionRequest()
     try:
-        bot, pt, fetcher, _ = _get_singletons()
+        bot, pt, fetcher, _ = _get_singletons(env_id)
 
         def _close() -> ClosePositionResponse:
             open_list = pt.get_open_positions()
@@ -1472,18 +1653,64 @@ async def close_paper_position(
 
 
 @app.post("/api/paper/add-funds", response_model=ActionResponse, tags=["Portfolio"])
-async def add_paper_funds(payload: AddFundsRequest) -> ActionResponse:
+async def add_paper_funds(
+    payload: AddFundsRequest,
+    env_id: str = Depends(_get_env_id),
+) -> ActionResponse:
     """Deposit additional virtual capital into PaperTrader."""
     try:
-        _, pt, _, _ = _get_singletons()
+        _, pt, _, _ = _get_singletons(env_id)
         new_cash = await asyncio.to_thread(pt.add_funds, float(payload.amount))
         return ActionResponse(
             status="ok",
-            message=f"Added ₹{payload.amount:,.2f}. New cash balance: ₹{new_cash:,.2f}",
+            message=f"Added ₹{payload.amount:,.2f} to {env_id}. New cash balance: ₹{new_cash:,.2f}",
         )
     except Exception as exc:
         logger.exception("Failed to add paper funds: %s", exc)
         raise HTTPException(status_code=500, detail="Failed to add virtual funds")
+
+
+@app.post("/api/paper/reset", response_model=ActionResponse, tags=["Portfolio"])
+async def reset_test_environment(env_id: str = Depends(_get_env_id)) -> ActionResponse:
+    """Reset a small-capital test environment ('10k' or '20k') cleanly back to starting balance."""
+    if env_id == "main":
+        raise HTTPException(
+            status_code=400,
+            detail="Reset is disabled on the Main Active environment to protect your primary history.",
+        )
+    try:
+        bot, pt, _, _ = _get_singletons(env_id)
+        env_lock = _get_env_lock(env_id)
+
+        def _reset() -> ActionResponse:
+            with env_lock:
+                was_running = bool(bot.is_running)
+                if was_running:
+                    bot.stop()
+                    _invalidate_env_summary_cache()
+                pt.reset(initial_capital=pt.initial_capital)
+                bot.clear_logs()
+                bot._symbol_cooldown.clear()
+                bot._reversal_streak.clear()
+                bot._cash_skip_log_ts.clear()
+                bot._cycle_count = 0
+                bot._daily_trades_count = 0
+                bot._add_log(
+                    "INFO",
+                    f"Reset {bot.env_spec.get('label', env_id)} wallet to ₹{pt.initial_capital:,.0f}.",
+                )
+                _invalidate_env_summary_cache()
+            return ActionResponse(
+                status="ok",
+                message=f"Reset {bot.env_spec.get('label', env_id)} to ₹{pt.initial_capital:,.0f}.",
+            )
+
+        return await asyncio.to_thread(_reset)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("Failed to reset environment %s: %s", env_id, exc)
+        raise HTTPException(status_code=500, detail=f"Failed to reset {env_id} environment")
 
 
 @app.post("/api/broker/login", response_model=ActionResponse, tags=["Broker"])
@@ -1950,17 +2177,25 @@ async def run_strategy_backtest(payload: BacktestRequest) -> BacktestResponse:
 
 
 @app.websocket("/ws/live")
-async def websocket_live(websocket: WebSocket) -> None:
-    """Stream portfolio, positions, bot status, logs, and Angel One ticks every 2s."""
-    await ws_manager.connect(websocket)
+async def websocket_live(
+    websocket: WebSocket,
+    env: str = Query(default="main"),
+) -> None:
+    """Stream selected environment's portfolio, positions, bot status, logs, plus ticks & all env summaries every 2s."""
+    env_id = _resolve_env_id(env=env)
+    await ws_manager.connect(websocket, env_id=env_id)
     try:
-        # Push initial snapshot immediately so the UI renders without delay.
+        # Push selected environment snapshot immediately so open positions & portfolio render without delay.
         try:
-            initial_messages = await asyncio.to_thread(_collect_live_ws_messages)
-            for msg in initial_messages:
+            per_env, shared = await asyncio.to_thread(_collect_live_ws_messages, [env_id], False)
+            for msg in per_env.get(env_id, []) + shared:
                 sent = await ws_manager.send_personal_message(msg, websocket)
                 if not sent:
                     return
+            envs_payload = {"type": "environments", "data": await asyncio.to_thread(_build_environments_summary)}
+            sent = await ws_manager.send_personal_message(envs_payload, websocket)
+            if not sent:
+                return
         except Exception as exc:
             logger.debug("Initial WebSocket push failed: %s", exc)
 

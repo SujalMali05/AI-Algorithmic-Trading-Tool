@@ -22,6 +22,7 @@ import {
 } from 'recharts';
 import { useIndexBreadth, useOptionChain } from '../hooks/useApi';
 import { cn, formatCurrency, formatNumber, formatPercent } from '../lib/utils';
+import { useChartTheme } from '../lib/theme';
 import { KPICard } from '../components/common/KPICard';
 import { StatusBadge } from '../components/common/StatusBadge';
 
@@ -43,6 +44,7 @@ function formatOI(oi: number): string {
 }
 
 export function FnOOptions() {
+  const chartTheme = useChartTheme();
   const [selectedIndex, setSelectedIndex] = useState<string>('NIFTY');
   const [numStrikes, setNumStrikes] = useState<number>(8);
 
@@ -93,7 +95,7 @@ export function FnOOptions() {
   return (
     <div className="space-y-6">
       {/* Control Bar */}
-      <div className="rounded-xl border border-[#2d3748] bg-[#1a1f2e] p-4 shadow-lg">
+      <div className="rounded-xl border border-border bg-bg-card p-4 shadow-lg">
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div className="flex flex-wrap items-center gap-2">
             {FNO_SYMBOLS.map((sym) => {
@@ -106,8 +108,8 @@ export function FnOOptions() {
                   className={cn(
                     'rounded-lg px-3.5 py-2 text-xs font-bold transition-all cursor-pointer border',
                     active
-                      ? 'border-[#00d4aa]/55 bg-[#00d4aa]/15 text-[#00d4aa]'
-                      : 'border-[#2d3748] bg-[#111827] text-[#94a3b8] hover:text-[#f8fafc] hover:border-[#4ecdc4]/40'
+                      ? 'border-profit/55 bg-profit/15 text-profit'
+                      : 'border-border bg-bg-secondary text-text-secondary hover:text-text-primary hover:border-accent/40'
                   )}
                 >
                   {sym}
@@ -117,12 +119,12 @@ export function FnOOptions() {
           </div>
 
           <div className="flex items-center gap-2.5">
-            <label className="text-xs text-[#94a3b8] flex items-center gap-2">
+            <label className="text-xs text-text-secondary flex items-center gap-2">
               Strikes (±):
               <select
                 value={numStrikes}
                 onChange={(e) => setNumStrikes(Number(e.target.value))}
-                className="rounded-lg border border-[#2d3748] bg-[#111827] px-2.5 py-1.5 text-xs font-semibold text-[#f8fafc] focus:border-[#00d4aa] focus:outline-none"
+                className="rounded-lg border border-border bg-bg-secondary px-2.5 py-1.5 text-xs font-semibold text-text-primary focus:border-profit focus:outline-none"
               >
                 <option value={5}>±5 Strikes</option>
                 <option value={8}>±8 Strikes</option>
@@ -135,11 +137,11 @@ export function FnOOptions() {
                 void refetchChain();
                 if (supportsBreadth) void refetchBreadth();
               }}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-[#2d3748] bg-[#111827] px-3 py-1.5 text-xs font-semibold text-[#f8fafc] hover:border-[#4ecdc4]/50 cursor-pointer"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-bg-secondary px-3 py-1.5 text-xs font-semibold text-text-primary hover:border-accent/50 cursor-pointer"
             >
               <RefreshCw
                 className={cn(
-                  'h-3.5 w-3.5 text-[#4ecdc4]',
+                  'h-3.5 w-3.5 text-accent',
                   (chainFetching || breadthFetching) && 'animate-spin'
                 )}
               />
@@ -150,7 +152,7 @@ export function FnOOptions() {
       </div>
 
       {chainError && (
-        <div className="rounded-xl border border-[#ff6b6b]/45 bg-[#ff6b6b]/10 p-4 text-xs text-[#ff6b6b]">
+        <div className="rounded-xl border border-loss/45 bg-loss/10 p-4 text-xs text-loss">
           Failed to fetch option chain for {selectedIndex}: {chainError.message}
         </div>
       )}
@@ -232,13 +234,13 @@ export function FnOOptions() {
       </div>
 
       {/* OI Distribution Bar Chart */}
-      <div className="rounded-xl border border-[#2d3748] bg-[#1a1f2e] p-5 shadow-lg">
+      <div className="rounded-xl border border-border bg-bg-card p-5 shadow-lg">
         <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
           <div>
-            <h3 className="text-sm font-bold text-[#f8fafc]">
+            <h3 className="text-sm font-bold text-text-primary">
               Open Interest Distribution by Strike (in K)
             </h3>
-            <p className="text-xs text-[#94a3b8]">
+            <p className="text-xs text-text-secondary">
               Call OI walls (resistance) vs Put OI walls (support) around ATM {chain?.atm_strike ?? ''}
             </p>
           </div>
@@ -257,20 +259,21 @@ export function FnOOptions() {
           <div className="h-60 w-full">
             <ResponsiveContainer width="100%" height="100%">
               <BarChart data={oiChartData} margin={{ top: 8, right: 16, left: 0, bottom: 0 }}>
-                <CartesianGrid stroke="#2d3748" strokeDasharray="3 3" strokeOpacity={0.45} />
-                <XAxis dataKey="strike" tick={{ fill: '#94a3b8', fontSize: 11 }} tickLine={false} />
-                <YAxis tick={{ fill: '#94a3b8', fontSize: 11 }} tickLine={false} axisLine={false} />
+                <CartesianGrid stroke={chartTheme.border} strokeDasharray="3 3" strokeOpacity={0.45} />
+                <XAxis dataKey="strike" tick={{ fill: chartTheme.textSecondary, fontSize: 11 }} tickLine={false} />
+                <YAxis tick={{ fill: chartTheme.textSecondary, fontSize: 11 }} tickLine={false} axisLine={false} />
                 <Tooltip
                   contentStyle={{
-                    backgroundColor: '#111827',
-                    borderColor: '#2d3748',
+                    backgroundColor: chartTheme.bgSecondary,
+                    borderColor: chartTheme.border,
                     borderRadius: '10px',
                     fontSize: '12px',
+                    color: chartTheme.textPrimary,
                   }}
                 />
-                <Legend wrapperStyle={{ fontSize: '12px' }} />
-                <Bar dataKey="Call OI" fill="#ff6b6b" radius={[4, 4, 0, 0]} />
-                <Bar dataKey="Put OI" fill="#00d4aa" radius={[4, 4, 0, 0]} />
+                <Legend wrapperStyle={{ fontSize: '12px', color: chartTheme.textSecondary }} />
+                <Bar dataKey="Call OI" fill={chartTheme.loss} radius={[4, 4, 0, 0]} />
+                <Bar dataKey="Put OI" fill={chartTheme.profit} radius={[4, 4, 0, 0]} />
               </BarChart>
             </ResponsiveContainer>
           </div>
@@ -278,39 +281,39 @@ export function FnOOptions() {
       </div>
 
       {/* Interactive Option Chain Matrix */}
-      <div className="rounded-xl border border-[#2d3748] bg-[#1a1f2e] p-5 shadow-lg">
+      <div className="rounded-xl border border-border bg-bg-card p-5 shadow-lg">
         <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
           <div>
-            <h3 className="text-sm font-bold text-[#f8fafc]">
+            <h3 className="text-sm font-bold text-text-primary">
               {selectedIndex} Option Chain & Black-Scholes Greeks
             </h3>
-            <p className="text-xs text-[#94a3b8]">
+            <p className="text-xs text-text-secondary">
               Highlighted ATM row · Shaded ITM zones · OI bars scaled against peak strike OI
             </p>
           </div>
         </div>
 
-        <div className="overflow-x-auto rounded-xl border border-[#2d3748] bg-[#111827]">
+        <div className="overflow-x-auto rounded-xl border border-border bg-bg-secondary">
           <table className="w-full border-collapse text-xs tabular-nums">
             <thead>
-              <tr className="border-b border-[#2d3748] bg-[#0a0e17]/90 text-[10px] font-bold uppercase tracking-wider text-[#94a3b8]">
-                <th className="px-3 py-2.5 text-right text-[#ff6b6b]">CE OI</th>
+              <tr className="border-b border-border bg-bg-primary/90 text-[10px] font-bold uppercase tracking-wider text-text-secondary">
+                <th className="px-3 py-2.5 text-right text-loss">CE OI</th>
                 <th className="px-3 py-2.5 text-right">Chg OI</th>
                 <th className="px-3 py-2.5 text-right">IV%</th>
                 <th className="px-3 py-2.5 text-right">Delta</th>
                 <th className="px-3 py-2.5 text-right">CE LTP</th>
-                <th className="px-4 py-2.5 text-center bg-[#1a1f2e] text-[#f8fafc]">STRIKE</th>
+                <th className="px-4 py-2.5 text-center bg-bg-card text-text-primary">STRIKE</th>
                 <th className="px-3 py-2.5 text-left">PE LTP</th>
                 <th className="px-3 py-2.5 text-left">Delta</th>
                 <th className="px-3 py-2.5 text-left">IV%</th>
                 <th className="px-3 py-2.5 text-left">Chg OI</th>
-                <th className="px-3 py-2.5 text-left text-[#00d4aa]">PE OI</th>
+                <th className="px-3 py-2.5 text-left text-profit">PE OI</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-[#2d3748]/50">
+            <tbody className="divide-y divide-border/50">
               {chainLoading ? (
                 <tr>
-                  <td colSpan={11} className="p-6 text-center text-[#94a3b8]">
+                  <td colSpan={11} className="p-6 text-center text-text-secondary">
                     Loading live option chain...
                   </td>
                 </tr>
@@ -324,18 +327,18 @@ export function FnOOptions() {
                     <tr
                       key={row.strike}
                       className={cn(
-                        'transition-colors hover:bg-[#242b3d]/70',
-                        row.is_atm && 'ring-1 ring-inset ring-[#ffd93d]/60 bg-[#ffd93d]/8'
+                        'transition-colors hover:bg-bg-hover/70',
+                        row.is_atm && 'ring-1 ring-inset ring-warning/60 bg-warning/8'
                       )}
                     >
                       <td
                         className={cn(
-                          'relative px-3 py-2 text-right font-medium text-[#f8fafc]',
-                          ceItm && 'bg-[#ff6b6b]/8'
+                          'relative px-3 py-2 text-right font-medium text-text-primary',
+                          ceItm && 'bg-loss/8'
                         )}
                       >
                         <div
-                          className="absolute inset-y-0 right-0 bg-[#ff6b6b]/15 pointer-events-none"
+                          className="absolute inset-y-0 right-0 bg-loss/15 pointer-events-none"
                           style={{ width: `${ceBarPct}%` }}
                         />
                         <span className="relative z-10">{formatOI(row.ce_oi)}</span>
@@ -343,32 +346,32 @@ export function FnOOptions() {
                       <td
                         className={cn(
                           'px-3 py-2 text-right',
-                          ceItm && 'bg-[#ff6b6b]/8',
-                          row.ce_chg_oi >= 0 ? 'text-[#00d4aa]' : 'text-[#ff6b6b]'
+                          ceItm && 'bg-loss/8',
+                          row.ce_chg_oi >= 0 ? 'text-profit' : 'text-loss'
                         )}
                       >
                         {row.ce_chg_oi >= 0 ? '+' : ''}
                         {formatOI(row.ce_chg_oi)}
                       </td>
-                      <td className={cn('px-3 py-2 text-right text-[#94a3b8]', ceItm && 'bg-[#ff6b6b]/8')}>
+                      <td className={cn('px-3 py-2 text-right text-text-secondary', ceItm && 'bg-loss/8')}>
                         {row.ce_iv.toFixed(1)}%
                       </td>
-                      <td className={cn('px-3 py-2 text-right text-[#94a3b8]', ceItm && 'bg-[#ff6b6b]/8')}>
+                      <td className={cn('px-3 py-2 text-right text-text-secondary', ceItm && 'bg-loss/8')}>
                         {row.ce_delta.toFixed(2)}
                       </td>
                       <td
                         className={cn(
-                          'px-3 py-2 text-right font-bold text-[#f8fafc]',
-                          ceItm && 'bg-[#ff6b6b]/8'
+                          'px-3 py-2 text-right font-bold text-text-primary',
+                          ceItm && 'bg-loss/8'
                         )}
                       >
                         ₹{row.ce_ltp.toFixed(2)}
                       </td>
 
-                      <td className="px-4 py-2 text-center font-extrabold bg-[#1a1f2e] text-[#ffd93d]">
+                      <td className="px-4 py-2 text-center font-extrabold bg-bg-card text-warning">
                         {formatNumber(row.strike)}
                         {row.is_atm && (
-                          <span className="ml-1.5 rounded bg-[#ffd93d]/20 px-1 py-0.5 text-[9px] text-[#ffd93d]">
+                          <span className="ml-1.5 rounded bg-warning/20 px-1 py-0.5 text-[9px] text-warning">
                             ATM
                           </span>
                         )}
@@ -376,23 +379,23 @@ export function FnOOptions() {
 
                       <td
                         className={cn(
-                          'px-3 py-2 text-left font-bold text-[#f8fafc]',
-                          peItm && 'bg-[#00d4aa]/8'
+                          'px-3 py-2 text-left font-bold text-text-primary',
+                          peItm && 'bg-profit/8'
                         )}
                       >
                         ₹{row.pe_ltp.toFixed(2)}
                       </td>
-                      <td className={cn('px-3 py-2 text-left text-[#94a3b8]', peItm && 'bg-[#00d4aa]/8')}>
+                      <td className={cn('px-3 py-2 text-left text-text-secondary', peItm && 'bg-profit/8')}>
                         {row.pe_delta.toFixed(2)}
                       </td>
-                      <td className={cn('px-3 py-2 text-left text-[#94a3b8]', peItm && 'bg-[#00d4aa]/8')}>
+                      <td className={cn('px-3 py-2 text-left text-text-secondary', peItm && 'bg-profit/8')}>
                         {row.pe_iv.toFixed(1)}%
                       </td>
                       <td
                         className={cn(
                           'px-3 py-2 text-left',
-                          peItm && 'bg-[#00d4aa]/8',
-                          row.pe_chg_oi >= 0 ? 'text-[#00d4aa]' : 'text-[#ff6b6b]'
+                          peItm && 'bg-profit/8',
+                          row.pe_chg_oi >= 0 ? 'text-profit' : 'text-loss'
                         )}
                       >
                         {row.pe_chg_oi >= 0 ? '+' : ''}
@@ -400,12 +403,12 @@ export function FnOOptions() {
                       </td>
                       <td
                         className={cn(
-                          'relative px-3 py-2 text-left font-medium text-[#f8fafc]',
-                          peItm && 'bg-[#00d4aa]/8'
+                          'relative px-3 py-2 text-left font-medium text-text-primary',
+                          peItm && 'bg-profit/8'
                         )}
                       >
                         <div
-                          className="absolute inset-y-0 left-0 bg-[#00d4aa]/15 pointer-events-none"
+                          className="absolute inset-y-0 left-0 bg-profit/15 pointer-events-none"
                           style={{ width: `${peBarPct}%` }}
                         />
                         <span className="relative z-10">{formatOI(row.pe_oi)}</span>
@@ -421,14 +424,14 @@ export function FnOOptions() {
 
       {/* Constituent Breadth Heatmap for Equity Indices */}
       {supportsBreadth && (
-        <div className="rounded-xl border border-[#2d3748] bg-[#1a1f2e] p-5 shadow-lg space-y-4">
+        <div className="rounded-xl border border-border bg-bg-card p-5 shadow-lg space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
-              <h3 className="text-sm font-bold text-[#f8fafc] flex items-center gap-2">
-                <Flame className="h-4 w-4 text-[#ffd93d]" />
+              <h3 className="text-sm font-bold text-text-primary flex items-center gap-2">
+                <Flame className="h-4 w-4 text-warning" />
                 {selectedIndex} Heavyweight Constituent Breadth Heatmap
               </h3>
-              <p className="text-xs text-[#94a3b8]">
+              <p className="text-xs text-text-secondary">
                 Weighted multi-factor direction check across index constituents (VWAP + EMA + RSI)
               </p>
             </div>
@@ -444,10 +447,10 @@ export function FnOOptions() {
                       : 'warning'
                   }
                 />
-                <span className="rounded-lg border border-[#2d3748] bg-[#111827] px-2.5 py-1 text-[#00d4aa]">
+                <span className="rounded-lg border border-border bg-bg-secondary px-2.5 py-1 text-profit">
                   Bull Wt: {breadth.bullish_weight_pct.toFixed(1)}% ({breadth.advancers}↑)
                 </span>
-                <span className="rounded-lg border border-[#2d3748] bg-[#111827] px-2.5 py-1 text-[#ff6b6b]">
+                <span className="rounded-lg border border-border bg-bg-secondary px-2.5 py-1 text-loss">
                   Bear Wt: {breadth.bearish_weight_pct.toFixed(1)}% ({breadth.decliners}↓)
                 </span>
               </div>
@@ -471,37 +474,37 @@ export function FnOOptions() {
                     className={cn(
                       'rounded-xl border p-3.5 transition-all tabular-nums',
                       bullish
-                        ? 'border-[#00d4aa]/40 bg-[#00d4aa]/8'
+                        ? 'border-profit/40 bg-profit/8'
                         : bearish
-                        ? 'border-[#ff6b6b]/40 bg-[#ff6b6b]/8'
-                        : 'border-[#2d3748] bg-[#111827]'
+                        ? 'border-loss/40 bg-loss/8'
+                        : 'border-border bg-bg-secondary'
                     )}
                   >
                     <div className="flex items-start justify-between gap-1">
                       <div>
-                        <p className="text-xs font-bold text-[#f8fafc]">{c.name}</p>
-                        <p className="text-[10px] text-[#64748b]">Wt {c.weight_pct.toFixed(1)}%</p>
+                        <p className="text-xs font-bold text-text-primary">{c.name}</p>
+                        <p className="text-[10px] text-text-muted">Wt {c.weight_pct.toFixed(1)}%</p>
                       </div>
                       {c.change_pct >= 0 ? (
-                        <TrendingUp className="h-3.5 w-3.5 text-[#00d4aa]" />
+                        <TrendingUp className="h-3.5 w-3.5 text-profit" />
                       ) : (
-                        <TrendingDown className="h-3.5 w-3.5 text-[#ff6b6b]" />
+                        <TrendingDown className="h-3.5 w-3.5 text-loss" />
                       )}
                     </div>
                     <div className="mt-2 flex items-baseline justify-between">
-                      <span className="text-sm font-extrabold text-[#f8fafc]">
+                      <span className="text-sm font-extrabold text-text-primary">
                         ₹{c.price.toFixed(2)}
                       </span>
                       <span
                         className={cn(
                           'text-xs font-bold',
-                          c.change_pct >= 0 ? 'text-[#00d4aa]' : 'text-[#ff6b6b]'
+                          c.change_pct >= 0 ? 'text-profit' : 'text-loss'
                         )}
                       >
                         {formatPercent(c.change_pct)}
                       </span>
                     </div>
-                    <div className="mt-2 flex items-center justify-between text-[10px] text-[#94a3b8]">
+                    <div className="mt-2 flex items-center justify-between text-[10px] text-text-secondary">
                       <span>RSI {c.rsi.toFixed(0)}</span>
                       <span>{c.above_vwap ? 'VWAP+' : 'VWAP-'}</span>
                       <span>{c.ema_bullish ? 'EMA+' : 'EMA-'}</span>

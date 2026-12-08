@@ -19,11 +19,11 @@ export interface KPICardProps {
 }
 
 const ACCENT_ICON_BG: Record<NonNullable<KPICardProps['accent']>, string> = {
-  profit: 'bg-[#00d4aa]/12 text-[#00d4aa] border-[#00d4aa]/25',
-  loss: 'bg-[#ff6b6b]/12 text-[#ff6b6b] border-[#ff6b6b]/25',
-  accent: 'bg-[#4ecdc4]/12 text-[#4ecdc4] border-[#4ecdc4]/25',
-  warning: 'bg-[#ffd93d]/12 text-[#ffd93d] border-[#ffd93d]/25',
-  neutral: 'bg-[#242b3d] text-[#94a3b8] border-[#2d3748]',
+  profit: 'bg-profit/12 text-profit border-profit/25',
+  loss: 'bg-loss/12 text-loss border-loss/25',
+  accent: 'bg-accent/12 text-accent border-accent/25',
+  warning: 'bg-warning/12 text-warning border-warning/25',
+  neutral: 'bg-bg-hover text-text-secondary border-border',
 };
 
 export function KPICard({
@@ -42,7 +42,7 @@ export function KPICard({
     return (
       <div
         className={cn(
-          'rounded-xl border border-[#2d3748] bg-[#1a1f2e] p-4 shadow-lg',
+          'rounded-xl border border-border bg-bg-card p-4 shadow-lg',
           className
         )}
       >
@@ -61,20 +61,20 @@ export function KPICard({
 
   const valueColorClass =
     accent === 'profit'
-      ? 'text-[#00d4aa]'
+      ? 'text-profit'
       : accent === 'loss'
-        ? 'text-[#ff6b6b]'
-        : 'text-[#f8fafc]';
+        ? 'text-loss'
+        : 'text-text-primary';
 
   return (
     <div
       className={cn(
-        'group rounded-xl border border-[#2d3748] bg-[#1a1f2e] p-4 transition-all duration-200 hover:border-[#4ecdc4]/45 hover:bg-[#1e2436] shadow-lg shadow-black/20',
+        'group rounded-xl border border-border bg-bg-card p-4 transition-all duration-200 hover:border-accent/45 hover:bg-bg-subtle shadow-sm dark:shadow-lg dark:shadow-black/20',
         className
       )}
     >
       <div className="flex items-start justify-between gap-2">
-        <span className="text-xs font-medium uppercase tracking-wider text-[#94a3b8]">
+        <span className="text-xs font-medium uppercase tracking-wider text-text-secondary">
           {title}
         </span>
         {icon && (
@@ -99,10 +99,10 @@ export function KPICard({
             className={cn(
               'inline-flex items-center gap-1 font-semibold tabular-nums',
               trend.direction === 'up'
-                ? 'text-[#00d4aa]'
+                ? 'text-profit'
                 : trend.direction === 'down'
-                  ? 'text-[#ff6b6b]'
-                  : 'text-[#94a3b8]'
+                  ? 'text-loss'
+                  : 'text-text-secondary'
             )}
           >
             {trend.direction === 'up' && <ArrowUpRight className="h-3.5 w-3.5" />}
@@ -114,7 +114,7 @@ export function KPICard({
           <span />
         )}
         {subtitle && (
-          <span className="text-[#94a3b8] truncate max-w-full tabular-nums">{subtitle}</span>
+          <span className="text-text-secondary truncate max-w-full tabular-nums">{subtitle}</span>
         )}
       </div>
     </div>

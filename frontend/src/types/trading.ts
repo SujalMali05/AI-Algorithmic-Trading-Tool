@@ -1,3 +1,26 @@
+export type TradingEnvId = 'main' | '10k' | '20k' | '30k';
+
+export interface TradingEnvironmentSummary {
+  id: TradingEnvId;
+  label: string;
+  short_label: string;
+  initial_capital: number;
+  total_value: number;
+  cash: number;
+  total_pnl: number;
+  total_pnl_pct: number;
+  num_open_positions: number;
+  num_closed_trades: number;
+  win_rate: number;
+  bot_running: boolean;
+  cycles: number;
+  daily_trades: number;
+  min_grade: string;
+  timeframe: string;
+  lots_per_fno_trade: number;
+  mis_leverage: number;
+}
+
 export type TradingCategory =
   | 'NIFTY_OPTIONS'
   | 'BANKNIFTY_OPTIONS'
@@ -172,6 +195,7 @@ export interface AutoTraderConfig {
   fno_max_one_per_underlying: boolean;
   enable_index_breadth: boolean;
   fno_intraday_square_off?: boolean;
+  max_trade_capital_pct?: number;
 }
 
 export type AutoTraderConfigUpdate = Partial<AutoTraderConfig>;

@@ -41,6 +41,7 @@ import { DataTable, type DataTableColumn } from '../components/common/DataTable'
 import { FilterBar } from '../components/common/FilterBar';
 import { QtyCell } from '../components/common/QtyCell';
 import { StatusBadge } from '../components/common/StatusBadge';
+import { useChartTheme } from '../lib/theme';
 import type {
   Position,
   SegmentFilter,
@@ -48,9 +49,12 @@ import type {
   TradeEventFilter,
 } from '../types/trading';
 
-const DIST_COLORS = ['#00d4aa', '#ff6b6b', '#64748b'];
-
 export function Portfolio() {
+  const chartTheme = useChartTheme();
+  const distColors = useMemo(
+    () => [chartTheme.profit, chartTheme.loss, chartTheme.textMuted],
+    [chartTheme]
+  );
   const { data: stats, isLoading: statsLoading } = useStats();
   const { data: equityCurve = [], isLoading: curveLoading } = useEquityCurve();
   const { data: closedPositions = [], isLoading: closedLoading } = useClosedPositions(1000);
@@ -168,7 +172,7 @@ export function Portfolio() {
     {
       key: 'symbol',
       header: 'Symbol',
-      render: (row) => <span className="font-bold text-[#f8fafc]">{row.symbol}</span>,
+      render: (row) => <span className="font-bold text-text-primary">{row.symbol}</span>,
     },
     {
       key: 'side',
@@ -313,47 +317,47 @@ export function Portfolio() {
       {/* Best & Worst Trade Highlights */}
       {stats && (stats.best_trade || stats.worst_trade) && (
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          <div className="rounded-xl border border-[#00d4aa]/30 bg-[#1a1f2e] p-4 flex items-center justify-between">
+          <div className="rounded-xl border border-profit/30 bg-bg-card p-4 flex items-center justify-between">
             <div className="flex items-center gap-3">
-              <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-[#00d4aa]/15 text-[#00d4aa]">
+              <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-profit/15 text-profit">
                 <Award className="h-5 w-5" />
               </div>
               <div>
-                <p className="text-[11px] uppercase tracking-wider text-[#94a3b8]">Best Trade</p>
-                <p className="text-sm font-bold text-[#f8fafc]">
+                <p className="text-[11px] uppercase tracking-wider text-text-secondary">Best Trade</p>
+                <p className="text-sm font-bold text-text-primary">
                   {stats.best_trade?.symbol ?? '—'}
                 </p>
-                <p className="text-xs text-[#64748b]">{stats.best_trade?.exit_time ?? ''}</p>
+                <p className="text-xs text-text-muted">{stats.best_trade?.exit_time ?? ''}</p>
               </div>
             </div>
             <div className="text-right tabular-nums">
-              <p className="text-base font-bold text-[#00d4aa]">
+              <p className="text-base font-bold text-profit">
                 {formatCurrency(stats.best_trade?.pnl ?? 0, true)}
               </p>
-              <p className="text-xs text-[#94a3b8]">
+              <p className="text-xs text-text-secondary">
                 Avg Win: {formatCurrency(stats.avg_win)}
               </p>
             </div>
           </div>
 
-          <div className="rounded-xl border border-[#ff6b6b]/30 bg-[#1a1f2e] p-4 flex items-center justify-between">
+          <div className="rounded-xl border border-loss/30 bg-bg-card p-4 flex items-center justify-between">
             <div className="flex items-center gap-3">
-              <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-[#ff6b6b]/15 text-[#ff6b6b]">
+              <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-loss/15 text-loss">
                 <TrendingDown className="h-5 w-5" />
               </div>
               <div>
-                <p className="text-[11px] uppercase tracking-wider text-[#94a3b8]">Worst Trade</p>
-                <p className="text-sm font-bold text-[#f8fafc]">
+                <p className="text-[11px] uppercase tracking-wider text-text-secondary">Worst Trade</p>
+                <p className="text-sm font-bold text-text-primary">
                   {stats.worst_trade?.symbol ?? '—'}
                 </p>
-                <p className="text-xs text-[#64748b]">{stats.worst_trade?.exit_time ?? ''}</p>
+                <p className="text-xs text-text-muted">{stats.worst_trade?.exit_time ?? ''}</p>
               </div>
             </div>
             <div className="text-right tabular-nums">
-              <p className="text-base font-bold text-[#ff6b6b]">
+              <p className="text-base font-bold text-loss">
                 {formatCurrency(stats.worst_trade?.pnl ?? 0, true)}
               </p>
-              <p className="text-xs text-[#94a3b8]">
+              <p className="text-xs text-text-secondary">
                 Avg Loss: {formatCurrency(stats.avg_loss)}
               </p>
             </div>
@@ -363,13 +367,13 @@ export function Portfolio() {
 
       {/* Equity Curve + Drawdown Chart */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-        <div className="rounded-xl border border-[#2d3748] bg-[#1a1f2e] p-4 shadow-lg">
-          <h2 className="text-sm font-bold text-[#f8fafc] mb-1">Equity Curve</h2>
-          <p className="text-xs text-[#94a3b8] mb-3">Historical portfolio value progression</p>
+        <div className="rounded-xl border border-border bg-bg-card p-4 shadow-lg">
+          <h2 className="text-sm font-bold text-text-primary mb-1">Equity Curve</h2>
+          <p className="text-xs text-text-secondary mb-3">Historical portfolio value progression</p>
           {curveLoading ? (
             <div className="skeleton h-64 w-full rounded-lg" />
           ) : curveChartData.length === 0 ? (
-            <div className="flex h-64 items-center justify-center text-xs text-[#64748b]">
+            <div className="flex h-64 items-center justify-center text-xs text-text-muted">
               Not enough historical points recorded yet.
             </div>
           ) : (
@@ -378,14 +382,14 @@ export function Portfolio() {
                 <AreaChart data={curveChartData}>
                   <defs>
                     <linearGradient id="portEqGrad" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="5%" stopColor="#00d4aa" stopOpacity={0.35} />
-                      <stop offset="95%" stopColor="#00d4aa" stopOpacity={0.0} />
+                      <stop offset="5%" stopColor={chartTheme.profit} stopOpacity={0.35} />
+                      <stop offset="95%" stopColor={chartTheme.profit} stopOpacity={0.0} />
                     </linearGradient>
                   </defs>
-                  <CartesianGrid strokeDasharray="3 3" stroke="#2d3748" opacity={0.4} />
-                  <XAxis dataKey="time" stroke="#64748b" fontSize={11} />
+                  <CartesianGrid strokeDasharray="3 3" stroke={chartTheme.border} opacity={0.4} />
+                  <XAxis dataKey="time" stroke={chartTheme.textMuted} fontSize={11} />
                   <YAxis
-                    stroke="#64748b"
+                    stroke={chartTheme.textMuted}
                     fontSize={11}
                     width={70}
                     domain={['auto', 'auto']}
@@ -393,11 +397,11 @@ export function Portfolio() {
                   />
                   <Tooltip
                     contentStyle={{
-                      backgroundColor: '#111827',
-                      border: '1px solid #2d3748',
+                      backgroundColor: chartTheme.bgSecondary,
+                      border: `1px solid ${chartTheme.border}`,
                       borderRadius: '10px',
                       fontSize: '12px',
-                      color: '#f8fafc',
+                      color: chartTheme.textPrimary,
                     }}
                     formatter={(value) => [
                       typeof value === 'number' ? formatCurrency(value) : String(value ?? ''),
@@ -407,10 +411,11 @@ export function Portfolio() {
                   <Area
                     type="monotone"
                     dataKey="totalValue"
-                    stroke="#00d4aa"
+                    stroke={chartTheme.profit}
                     strokeWidth={2}
-                    dot={curveChartData.length <= 3 ? { r: 4, fill: '#00d4aa', strokeWidth: 0 } : false}
+                    dot={curveChartData.length <= 3 ? { r: 4, fill: chartTheme.profit, strokeWidth: 0 } : false}
                     fill="url(#portEqGrad)"
+                    isAnimationActive={false}
                   />
                 </AreaChart>
               </ResponsiveContainer>
@@ -418,13 +423,13 @@ export function Portfolio() {
           )}
         </div>
 
-        <div className="rounded-xl border border-[#2d3748] bg-[#1a1f2e] p-4 shadow-lg">
-          <h2 className="text-sm font-bold text-[#f8fafc] mb-1">Drawdown (%)</h2>
-          <p className="text-xs text-[#94a3b8] mb-3">Peak-to-trough underwater equity curve</p>
+        <div className="rounded-xl border border-border bg-bg-card p-4 shadow-lg">
+          <h2 className="text-sm font-bold text-text-primary mb-1">Drawdown (%)</h2>
+          <p className="text-xs text-text-secondary mb-3">Peak-to-trough underwater equity curve</p>
           {curveLoading ? (
             <div className="skeleton h-64 w-full rounded-lg" />
           ) : curveChartData.length === 0 ? (
-            <div className="flex h-64 items-center justify-center text-xs text-[#64748b]">
+            <div className="flex h-64 items-center justify-center text-xs text-text-muted">
               Not enough historical points recorded yet.
             </div>
           ) : (
@@ -433,24 +438,24 @@ export function Portfolio() {
                 <AreaChart data={curveChartData}>
                   <defs>
                     <linearGradient id="ddGrad" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="5%" stopColor="#ff6b6b" stopOpacity={0.05} />
-                      <stop offset="95%" stopColor="#ff6b6b" stopOpacity={0.4} />
+                      <stop offset="5%" stopColor={chartTheme.loss} stopOpacity={0.05} />
+                      <stop offset="95%" stopColor={chartTheme.loss} stopOpacity={0.4} />
                     </linearGradient>
                   </defs>
-                  <CartesianGrid strokeDasharray="3 3" stroke="#2d3748" opacity={0.4} />
-                  <XAxis dataKey="time" stroke="#64748b" fontSize={11} />
+                  <CartesianGrid strokeDasharray="3 3" stroke={chartTheme.border} opacity={0.4} />
+                  <XAxis dataKey="time" stroke={chartTheme.textMuted} fontSize={11} />
                   <YAxis
-                    stroke="#64748b"
+                    stroke={chartTheme.textMuted}
                     fontSize={11}
                     tickFormatter={(v) => `${Number(v).toFixed(1)}%`}
                   />
                   <Tooltip
                     contentStyle={{
-                      backgroundColor: '#111827',
-                      border: '1px solid #2d3748',
+                      backgroundColor: chartTheme.bgSecondary,
+                      border: `1px solid ${chartTheme.border}`,
                       borderRadius: '10px',
                       fontSize: '12px',
-                      color: '#f8fafc',
+                      color: chartTheme.textPrimary,
                     }}
                     formatter={(value) => [
                       typeof value === 'number' ? `${value.toFixed(2)}%` : String(value ?? ''),
@@ -460,10 +465,11 @@ export function Portfolio() {
                   <Area
                     type="monotone"
                     dataKey="drawdownPct"
-                    stroke="#ff6b6b"
+                    stroke={chartTheme.loss}
                     strokeWidth={2}
-                    dot={curveChartData.length <= 3 ? { r: 4, fill: '#ff6b6b', strokeWidth: 0 } : false}
+                    dot={curveChartData.length <= 3 ? { r: 4, fill: chartTheme.loss, strokeWidth: 0 } : false}
                     fill="url(#ddGrad)"
+                    isAnimationActive={false}
                   />
                 </AreaChart>
               </ResponsiveContainer>
@@ -500,11 +506,11 @@ export function Portfolio() {
 
       {/* Trade Distribution Charts */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-        <div className="rounded-xl border border-[#2d3748] bg-[#1a1f2e] p-4 shadow-lg">
-          <h3 className="text-sm font-bold text-[#f8fafc] mb-1">Outcome Distribution</h3>
-          <p className="text-xs text-[#94a3b8] mb-3">Win vs Loss count in current filter</p>
+        <div className="rounded-xl border border-border bg-bg-card p-4 shadow-lg">
+          <h3 className="text-sm font-bold text-text-primary mb-1">Outcome Distribution</h3>
+          <p className="text-xs text-text-secondary mb-3">Win vs Loss count in current filter</p>
           {winLossDistribution.length === 0 ? (
-            <div className="flex h-56 items-center justify-center text-xs text-[#64748b]">
+            <div className="flex h-56 items-center justify-center text-xs text-text-muted">
               No closed trades match current filters.
             </div>
           ) : (
@@ -525,17 +531,17 @@ export function Portfolio() {
                       {winLossDistribution.map((entry, idx) => (
                         <Cell
                           key={entry.name}
-                          fill={DIST_COLORS[idx % DIST_COLORS.length]}
+                          fill={distColors[idx % distColors.length]}
                         />
                       ))}
                     </Pie>
                     <Tooltip
                       contentStyle={{
-                        backgroundColor: '#111827',
-                        border: '1px solid #2d3748',
+                        backgroundColor: chartTheme.bgSecondary,
+                        border: `1px solid ${chartTheme.border}`,
                         borderRadius: '10px',
                         fontSize: '12px',
-                        color: '#f8fafc',
+                        color: chartTheme.textPrimary,
                       }}
                     />
                   </PieChart>
@@ -545,16 +551,16 @@ export function Portfolio() {
                 {winLossDistribution.map((item, idx) => (
                   <div
                     key={item.name}
-                    className="flex items-center justify-between rounded-lg border border-[#2d3748] bg-[#111827] px-3 py-2"
+                    className="flex items-center justify-between rounded-lg border border-border bg-bg-secondary px-3 py-2"
                   >
                     <div className="flex items-center gap-2">
                       <span
                         className="h-2.5 w-2.5 rounded-full"
-                        style={{ backgroundColor: DIST_COLORS[idx % DIST_COLORS.length] }}
+                        style={{ backgroundColor: distColors[idx % distColors.length] }}
                       />
-                      <span className="text-[#94a3b8]">{item.name}</span>
+                      <span className="text-text-secondary">{item.name}</span>
                     </div>
-                    <span className="font-bold text-[#f8fafc] tabular-nums">{item.value}</span>
+                    <span className="font-bold text-text-primary tabular-nums">{item.value}</span>
                   </div>
                 ))}
               </div>
@@ -562,31 +568,31 @@ export function Portfolio() {
           )}
         </div>
 
-        <div className="rounded-xl border border-[#2d3748] bg-[#1a1f2e] p-4 shadow-lg">
-          <h3 className="text-sm font-bold text-[#f8fafc] mb-1">P&L by Confluence Grade</h3>
-          <p className="text-xs text-[#94a3b8] mb-3">Net realized performance across signal grades</p>
+        <div className="rounded-xl border border-border bg-bg-card p-4 shadow-lg">
+          <h3 className="text-sm font-bold text-text-primary mb-1">P&L by Confluence Grade</h3>
+          <p className="text-xs text-text-secondary mb-3">Net realized performance across signal grades</p>
           {gradePnlBreakdown.length === 0 ? (
-            <div className="flex h-56 items-center justify-center text-xs text-[#64748b]">
+            <div className="flex h-56 items-center justify-center text-xs text-text-muted">
               No grade breakdown data available.
             </div>
           ) : (
             <div className="h-52 w-full">
               <ResponsiveContainer width="100%" height="100%">
                 <BarChart data={gradePnlBreakdown}>
-                  <CartesianGrid strokeDasharray="3 3" stroke="#2d3748" opacity={0.4} />
-                  <XAxis dataKey="grade" stroke="#64748b" fontSize={11} />
+                  <CartesianGrid strokeDasharray="3 3" stroke={chartTheme.border} opacity={0.4} />
+                  <XAxis dataKey="grade" stroke={chartTheme.textMuted} fontSize={11} />
                   <YAxis
-                    stroke="#64748b"
+                    stroke={chartTheme.textMuted}
                     fontSize={11}
                     tickFormatter={(v) => formatCompactCurrency(Number(v))}
                   />
                   <Tooltip
                     contentStyle={{
-                      backgroundColor: '#111827',
-                      border: '1px solid #2d3748',
+                      backgroundColor: chartTheme.bgSecondary,
+                      border: `1px solid ${chartTheme.border}`,
                       borderRadius: '10px',
                       fontSize: '12px',
-                      color: '#f8fafc',
+                      color: chartTheme.textPrimary,
                     }}
                     formatter={(value) => [
                       typeof value === 'number' ? formatCurrency(value, true) : String(value ?? ''),
@@ -595,7 +601,7 @@ export function Portfolio() {
                   />
                   <Bar dataKey="pnl" radius={[4, 4, 0, 0]}>
                     {gradePnlBreakdown.map((g) => (
-                      <Cell key={g.grade} fill={g.pnl >= 0 ? '#00d4aa' : '#ff6b6b'} />
+                      <Cell key={g.grade} fill={g.pnl >= 0 ? chartTheme.profit : chartTheme.loss} />
                     ))}
                   </Bar>
                 </BarChart>
@@ -609,10 +615,10 @@ export function Portfolio() {
       <div className="space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h2 className="text-sm font-bold text-[#f8fafc]">
+            <h2 className="text-sm font-bold text-text-primary">
               Detailed Trade History ({filteredTrades.length})
             </h2>
-            <p className="text-xs text-[#94a3b8]">
+            <p className="text-xs text-text-secondary">
               Complete record of realized trades, R-multiples, and exit reasons
             </p>
           </div>
@@ -620,7 +626,7 @@ export function Portfolio() {
             type="button"
             onClick={handleExportCsv}
             disabled={filteredTrades.length === 0}
-            className="inline-flex items-center gap-2 rounded-xl border border-[#4ecdc4]/45 bg-[#4ecdc4]/10 px-4 py-2 text-xs font-bold text-[#4ecdc4] hover:bg-[#4ecdc4]/20 disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
+            className="inline-flex items-center gap-2 rounded-xl border border-accent/45 bg-accent/10 px-4 py-2 text-xs font-bold text-accent hover:bg-accent/20 disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
           >
             <Download className="h-3.5 w-3.5" />
             Export CSV

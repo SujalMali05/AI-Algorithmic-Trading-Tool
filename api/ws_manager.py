@@ -6,7 +6,7 @@ import asyncio
 import json
 import logging
 import math
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from fastapi import WebSocket
 
@@ -46,21 +46,28 @@ class ConnectionManager:
 
     def __init__(self, send_timeout_seconds: float = 5.0) -> None:
         self._connections: Dict[WebSocket, asyncio.Lock] = {}
+        self._client_envs: Dict[WebSocket, str] = {}
         self._send_timeout_seconds = send_timeout_seconds
 
     @property
     def connection_count(self) -> int:
         return len(self._connections)
 
-    async def connect(self, websocket: WebSocket) -> None:
-        """Accept an incoming WebSocket connection and register it."""
+    def get_active_envs(self) -> List[str]:
+        envs = list(dict.fromkeys(self._client_envs.values()))
+        return envs if envs else ["main"]
+
+    async def connect(self, websocket: WebSocket, env_id: str = "main") -> None:
+        """Accept an incoming WebSocket connection and register its environment."""
         await websocket.accept()
         self._connections[websocket] = asyncio.Lock()
-        logger.info("WebSocket client connected (active=%d)", len(self._connections))
+        self._client_envs[websocket] = str(env_id or "main")
+        logger.info("WebSocket client connected (env=%s, active=%d)", self._client_envs[websocket], len(self._connections))
 
     def disconnect(self, websocket: WebSocket) -> None:
         """Remove a WebSocket client cleanly (idempotent, cancellation-safe)."""
         removed = self._connections.pop(websocket, None)
+        self._client_envs.pop(websocket, None)
         if removed is not None:
             logger.info("WebSocket client disconnected (active=%d)", len(self._connections))
 
@@ -94,9 +101,13 @@ class ConnectionManager:
             return False
         return True
 
-    async def broadcast(self, message: Dict[str, Any]) -> int:
-        """Broadcast a JSON message concurrently to all connected WebSocket clients."""
-        snapshot = list(self._connections.items())
+    async def broadcast(self, message: Dict[str, Any], env_id: Optional[str] = None) -> int:
+        """Broadcast a JSON message concurrently to all matching connected WebSocket clients."""
+        snapshot = [
+            (ws, lock)
+            for ws, lock in self._connections.items()
+            if env_id is None or self._client_envs.get(ws, "main") == env_id
+        ]
         if not snapshot:
             return 0
 

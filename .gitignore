@@ -11,11 +11,13 @@ env/
 # Runtime cache, database, logs & broker secrets
 data/cache/
 *.db
+*.db-wal
+*.db-shm
 *.sqlite
 *.sqlite3
-data/autotrader_logs.json
-data/autotrader_config.json
-data/autotrader.lock
+data/autotrader_logs*.json
+data/autotrader_config*.json
+data/autotrader*.lock
 data/angelone_credentials.json
 data/scrip_master.json
 data/backups/

@@ -9,6 +9,7 @@ to:
 
 import time
 import logging
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional
@@ -18,6 +19,18 @@ from core.data_fetcher import DataFetcher
 from core.indicators import TechnicalIndicators
 
 logger = logging.getLogger(__name__)
+_SHARED_BREADTH_LOCK = threading.Lock()
+_SHARED_BREADTH_CACHE: Dict[str, tuple] = {}
+_BREADTH_KEY_LOCKS: Dict[str, threading.Lock] = {}
+
+
+def _get_breadth_key_lock(key: str) -> threading.Lock:
+    with _SHARED_BREADTH_LOCK:
+        lk = _BREADTH_KEY_LOCKS.get(key)
+        if lk is None:
+            lk = threading.Lock()
+            _BREADTH_KEY_LOCKS[key] = lk
+        return lk
 
 # Approximate free-float constituent weights
 INDEX_CONSTITUENTS: Dict[str, List[Dict]] = {
@@ -168,55 +181,67 @@ class IndexBreadthEngine:
 
         cache_key = f"{idx}_{interval}"
         now_ts = time.time()
-        if not force_refresh and cache_key in self._cache:
-            ts, res = self._cache[cache_key]
-            if now_ts - ts < self._cache_ttl:
-                return res
+        with _SHARED_BREADTH_LOCK:
+            cached = _SHARED_BREADTH_CACHE.get(cache_key)
+            if not force_refresh and cached and (now_ts - cached[0] < self._cache_ttl):
+                self._cache[cache_key] = cached
+                return cached[1]
 
-        items = INDEX_CONSTITUENTS[idx]
-        results: List[ConstituentStatus] = []
+        with _get_breadth_key_lock(cache_key):
+            now_ts = time.time()
+            with _SHARED_BREADTH_LOCK:
+                cached = _SHARED_BREADTH_CACHE.get(cache_key)
+                if not force_refresh and cached and (now_ts - cached[0] < self._cache_ttl):
+                    self._cache[cache_key] = cached
+                    return cached[1]
 
-        with ThreadPoolExecutor(max_workers=6) as pool:
-            futures = [pool.submit(self._analyze_one, it, interval) for it in items]
-            for f in futures:
-                r = f.result()
-                if r is not None:
-                    results.append(r)
+            items = INDEX_CONSTITUENTS[idx]
+            results: List[ConstituentStatus] = []
 
-        if not results:
-            return None
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                futures = [pool.submit(self._analyze_one, it, interval) for it in items]
+                for f in futures:
+                    r = f.result()
+                    if r is not None:
+                        results.append(r)
 
-        total_w = sum(c.weight_pct for c in results) or 1.0
-        weighted_score = sum(c.stock_score * c.weight_pct for c in results) / total_w * 100.0
-        bull_w = sum(c.weight_pct for c in results if c.bias == "BULLISH") / total_w * 100.0
-        bear_w = sum(c.weight_pct for c in results if c.bias == "BEARISH") / total_w * 100.0
-        adv = sum(1 for c in results if c.change_pct > 0)
-        dec = sum(1 for c in results if c.change_pct < 0)
+            if not results:
+                return None
 
-        if weighted_score >= 45.0:
-            sig = "STRONG_BULLISH"
-        elif weighted_score >= 20.0:
-            sig = "BULLISH"
-        elif weighted_score <= -45.0:
-            sig = "STRONG_BEARISH"
-        elif weighted_score <= -20.0:
-            sig = "BEARISH"
-        else:
-            sig = "NEUTRAL"
+            total_w = sum(c.weight_pct for c in results) or 1.0
+            weighted_score = sum(c.stock_score * c.weight_pct for c in results) / total_w * 100.0
+            bull_w = sum(c.weight_pct for c in results if c.bias == "BULLISH") / total_w * 100.0
+            bear_w = sum(c.weight_pct for c in results if c.bias == "BEARISH") / total_w * 100.0
+            adv = sum(1 for c in results if c.change_pct > 0)
+            dec = sum(1 for c in results if c.change_pct < 0)
 
-        # Sort by weight descending so heavyweights appear first
-        results.sort(key=lambda c: c.weight_pct, reverse=True)
+            if weighted_score >= 45.0:
+                sig = "STRONG_BULLISH"
+            elif weighted_score >= 20.0:
+                sig = "BULLISH"
+            elif weighted_score <= -45.0:
+                sig = "STRONG_BEARISH"
+            elif weighted_score <= -20.0:
+                sig = "BEARISH"
+            else:
+                sig = "NEUTRAL"
 
-        out = IndexBreadthResult(
-            index_symbol=idx,
-            weighted_score=round(weighted_score, 1),
-            bullish_weight_pct=round(bull_w, 1),
-            bearish_weight_pct=round(bear_w, 1),
-            advancers=adv,
-            decliners=dec,
-            breadth_signal=sig,
-            constituents=results,
-            timestamp=time.strftime("%Y-%m-%d %H:%M:%S"),
-        )
-        self._cache[cache_key] = (now_ts, out)
-        return out
+            # Sort by weight descending so heavyweights appear first
+            results.sort(key=lambda c: c.weight_pct, reverse=True)
+
+            out = IndexBreadthResult(
+                index_symbol=idx,
+                weighted_score=round(weighted_score, 1),
+                bullish_weight_pct=round(bull_w, 1),
+                bearish_weight_pct=round(bear_w, 1),
+                advancers=adv,
+                decliners=dec,
+                breadth_signal=sig,
+                constituents=results,
+                timestamp=time.strftime("%Y-%m-%d %H:%M:%S"),
+            )
+            entry = (now_ts, out)
+            with _SHARED_BREADTH_LOCK:
+                _SHARED_BREADTH_CACHE[cache_key] = entry
+            self._cache[cache_key] = entry
+            return out

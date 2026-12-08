@@ -51,17 +51,17 @@ export function QtyCell({ quantity, symbol, isFno, lotSize, inline = false }: Qt
   if (inline) {
     return (
       <span className="tabular-nums">
-        <span className="font-semibold text-[#f8fafc]">{qtyText}</span>
-        {breakdown && <span className="ml-1 text-[11px] text-[#94a3b8]">{breakdown}</span>}
+        <span className="font-semibold text-text-primary">{qtyText}</span>
+        {breakdown && <span className="ml-1 text-[11px] text-text-secondary">{breakdown}</span>}
       </span>
     );
   }
 
   return (
     <div className="flex flex-col items-end leading-tight tabular-nums">
-      <span className="font-semibold text-[#f8fafc] whitespace-nowrap">{qtyText}</span>
+      <span className="font-semibold text-text-primary whitespace-nowrap">{qtyText}</span>
       {breakdown && (
-        <span className="mt-0.5 text-[10px] text-[#94a3b8] whitespace-nowrap">{breakdown}</span>
+        <span className="mt-0.5 text-[10px] text-text-secondary whitespace-nowrap">{breakdown}</span>
       )}
     </div>
   );

@@ -59,11 +59,11 @@ COMMODITY_SPECS = {
         "name": "MCX Crude Oil (INR/bbl)", "lot_size": 100, "is_commodity": True, "mcx_unit": "barrel", "base_iv": 42.0,
     },
     "GOLD": {
-        "yf_symbol": "GC=F", "nse_symbol": "GOLD", "step": 100,
+        "yf_symbol": "GC=F", "nse_symbol": "GOLD", "step": 500,
         "name": "MCX Gold (INR/10g)", "lot_size": 100, "is_commodity": True, "mcx_unit": "10g", "base_iv": 18.0,
     },
     "SILVER": {
-        "yf_symbol": "SI=F", "nse_symbol": "SILVER", "step": 500,
+        "yf_symbol": "SI=F", "nse_symbol": "SILVER", "step": 1000,
         "name": "MCX Silver (INR/kg)", "lot_size": 30, "is_commodity": True, "mcx_unit": "1kg", "base_iv": 28.0,
     },
     "NATURALGAS": {
@@ -92,16 +92,24 @@ def round_to_tick(price: float, tick_size: float = 0.05) -> float:
     return max(tick, rounded)
 
 
+_LOT_SIZE_CACHE: Dict[Tuple[str, str], int] = {}
+
+
 def get_exchange_lot_size(index_symbol: str, expiry_date: Optional[str] = None) -> int:
     """
     Resolve official NSE / BSE / MCX lot size (quote multiplier per 1 lot).
     Prefers live Angel One OpenAPIScripMaster for the exact contract & expiry,
-    falling back to verified 2026 ALL_FNO_SPECS defaults.
+    falling back to verified 2026 ALL_FNO_SPECS defaults (memoized in O(1)).
     """
     idx = str(index_symbol or "").strip().upper()
     spec = ALL_FNO_SPECS.get(idx)
     if spec is None:
         return 1
+
+    exp_key = str(expiry_date or "").strip().upper()
+    cached = _LOT_SIZE_CACHE.get((idx, exp_key))
+    if cached is not None:
+        return cached
 
     default_lot = int(spec["lot_size"])
     try:
@@ -118,12 +126,13 @@ def get_exchange_lot_size(index_symbol: str, expiry_date: Optional[str] = None) 
         ao_lot = broker.get_lot_size(exch, idx, itype, expiry_str=expiry_date or "")
         if ao_lot is not None and ao_lot > 0:
             # Angel One encodes standard MCX GOLD (1 kg) lotsize as 1 while option LTP is quoted per 10g (100x multiplier)
-            if idx == "GOLD" and ao_lot == 1:
-                return 100
-            return int(ao_lot)
+            val = 100 if (idx == "GOLD" and ao_lot == 1) else int(ao_lot)
+            _LOT_SIZE_CACHE[(idx, exp_key)] = val
+            return val
     except Exception:
         pass
 
+    _LOT_SIZE_CACHE[(idx, exp_key)] = default_lot
     return default_lot
 
 
@@ -239,6 +248,7 @@ class OptionTradeSetup:
     confluence_score: int
     grade: str
     reasons: List[str] = field(default_factory=list)
+    data_source: str = ""
 
 
 # ════════════════════════════════════════════════════════
@@ -269,7 +279,7 @@ class FnOEngine:
         self._session = requests.Session()
         self._session.headers.update(self.HEADERS)
         self._cache: Dict[str, Tuple[float, OptionChainSummary]] = {}
-        self._cache_ttl = 60  # seconds
+        self._cache_ttl = 15  # seconds (short TTL so option entries stay near live quotes)
         self._usdinr_cache: Tuple[float, float] = (0.0, 84.5)
         self._last_valid_spot: Dict[str, float] = {}
         self._last_vix: float = 14.0
@@ -327,26 +337,36 @@ class FnOEngine:
             pass
 
         if not ao_spot_ok:
-            try:
-                ticker = yf.Ticker(spec["yf_symbol"])
-                hist = ticker.history(period="5d", interval="1d")
-                if not hist.empty:
-                    raw_spot = float(hist["Close"].iloc[-1])
-                    if raw_spot > 0:
-                        if spec.get("is_commodity"):
-                            usdinr = self._get_usdinr()
-                            unit = spec.get("mcx_unit", "barrel")
-                            if unit == "10g":
-                                spot = (raw_spot / 31.1035) * 10.0 * usdinr
-                            elif unit == "1kg":
-                                spot = (raw_spot / 31.1035) * 1000.0 * usdinr
+            # Never fabricate USD-converted MCX spot when Angel One credentials are saved
+            # (USD Yahoo spot ignores MCX duties/basis and produces wrong option strikes).
+            skip_usd_mcx = False
+            if spec.get("is_commodity"):
+                try:
+                    from core.broker_angelone import AngelOneBroker
+                    skip_usd_mcx = AngelOneBroker.has_credentials()
+                except Exception:
+                    skip_usd_mcx = False
+            if not skip_usd_mcx:
+                try:
+                    ticker = yf.Ticker(spec["yf_symbol"])
+                    hist = ticker.history(period="5d", interval="1d")
+                    if not hist.empty:
+                        raw_spot = float(hist["Close"].iloc[-1])
+                        if raw_spot > 0:
+                            if spec.get("is_commodity"):
+                                usdinr = self._get_usdinr()
+                                unit = spec.get("mcx_unit", "barrel")
+                                if unit == "10g":
+                                    spot = (raw_spot / 31.1035) * 10.0 * usdinr
+                                elif unit == "1kg":
+                                    spot = (raw_spot / 31.1035) * 1000.0 * usdinr
+                                else:
+                                    spot = raw_spot * usdinr
                             else:
-                                spot = raw_spot * usdinr
-                        else:
-                            spot = raw_spot
-                        self._last_valid_spot[idx] = spot
-            except Exception as e:
-                logger.warning(f"Failed fetching spot for {index_symbol}: {e} (keeping last valid spot ₹{spot:,.2f})")
+                                spot = raw_spot
+                            self._last_valid_spot[idx] = spot
+                except Exception as e:
+                    logger.warning(f"Failed fetching spot for {index_symbol}: {e} (keeping last valid spot ₹{spot:,.2f})")
 
         if not ao_vix_ok:
             try:
@@ -530,10 +550,18 @@ class FnOEngine:
 
             step = spec["step"]
             expiry_str, dte = self._next_weekly_expiry(idx)
-            strikes = [
-                int(round(atm + i * step)) if step >= 1 and float(step).is_integer() else round(atm + i * step, 2)
-                for i in range(-num_strikes, num_strikes + 1)
-            ]
+            avail_strikes = broker.get_option_strikes(idx, expiry_str)
+            if avail_strikes:
+                nearest_idx = min(range(len(avail_strikes)), key=lambda k: abs(avail_strikes[k] - spot))
+                atm = int(round(avail_strikes[nearest_idx])) if float(avail_strikes[nearest_idx]).is_integer() else avail_strikes[nearest_idx]
+                lo = max(0, nearest_idx - num_strikes)
+                hi = min(len(avail_strikes), nearest_idx + num_strikes + 1)
+                strikes = avail_strikes[lo:hi]
+            else:
+                strikes = [
+                    int(round(atm + i * step)) if step >= 1 and float(step).is_integer() else round(atm + i * step, 2)
+                    for i in range(-num_strikes, num_strikes + 1)
+                ]
             strikes = [s for s in strikes if s > 0]
             if not strikes:
                 return None
@@ -563,8 +591,10 @@ class FnOEngine:
 
                 ce_ltp_raw = float(ce_live.get("ltp") or 0.0)
                 pe_ltp_raw = float(pe_live.get("ltp") or 0.0)
-                ce_ltp = round_to_tick(ce_ltp_raw, tick) if ce_ltp_raw > 0 else round_to_tick(ce_g["price"], tick)
-                pe_ltp = round_to_tick(pe_ltp_raw, tick) if pe_ltp_raw > 0 else round_to_tick(pe_g["price"], tick)
+                ce_has_live = ce_ltp_raw > 0
+                pe_has_live = pe_ltp_raw > 0
+                ce_ltp = round_to_tick(ce_ltp_raw, tick) if ce_has_live else round_to_tick(ce_g["price"], tick)
+                pe_ltp = round_to_tick(pe_ltp_raw, tick) if pe_has_live else round_to_tick(pe_g["price"], tick)
 
                 ce_oi = int(ce_live.get("oi") or 0)
                 pe_oi = int(pe_live.get("oi") or 0)
@@ -581,7 +611,9 @@ class FnOEngine:
                     "CE_Delta": ce_g["delta"],
                     "CE_Theta": ce_g["theta"],
                     "CE_LTP": ce_ltp,
+                    "CE_Live": ce_has_live,
                     "Strike": strike,
+                    "PE_Live": pe_has_live,
                     "PE_LTP": pe_ltp,
                     "PE_Theta": pe_g["theta"],
                     "PE_Delta": pe_g["delta"],
@@ -827,6 +859,8 @@ class FnOEngine:
         grade: str,
         lots: int = 1,
         exit_profile: str = "BOTH",
+        force_refresh: bool = False,
+        intraday_capped: bool = False,
     ) -> Optional[OptionTradeSetup]:
         """
         Convert a Confluence Engine spot decision into a concrete F&O Option Trade Setup.
@@ -836,7 +870,7 @@ class FnOEngine:
         """
         idx = index_symbol.upper()
         spec = ALL_FNO_SPECS.get(idx, INDEX_SPECS["NIFTY"])
-        oc = self.get_option_chain(idx)
+        oc = self.get_option_chain(idx, force_refresh=force_refresh)
         df_c = oc.chain_df
         if df_c.empty:
             return None
@@ -878,12 +912,23 @@ class FnOEngine:
             else:
                 return None
 
-        row_match = df_c[df_c["Strike"] == target_strike]
-        if row_match.empty:
-            row_match = df_c.iloc[[len(df_c) // 2]]
-            target_strike = int(row_match["Strike"].iloc[0])
+        live_col = f"{opt_type}_Live"
+        if oc.data_source == "ANGELONE_LIVE" and live_col in df_c.columns:
+            live_df = df_c[(df_c[live_col] == True) & (df_c[f"{opt_type}_LTP"] >= 0.50)]
+            if live_df.empty:
+                return None  # Never buy/sell synthetic fallback strike on a live-feed chain
+            nearest_idx = (live_df["Strike"] - target_strike).abs().idxmin()
+            row = live_df.loc[nearest_idx]
+            target_strike = int(row["Strike"]) if float(row["Strike"]).is_integer() else float(row["Strike"])
+        else:
+            row_match = df_c[df_c["Strike"] == target_strike]
+            if row_match.empty:
+                nearest_idx = (df_c["Strike"] - target_strike).abs().idxmin()
+                row = df_c.loc[nearest_idx]
+                target_strike = int(row["Strike"]) if float(row["Strike"]).is_integer() else float(row["Strike"])
+            else:
+                row = row_match.iloc[0]
 
-        row = row_match.iloc[0]
         ltp = float(row[f"{opt_type}_LTP"])
         if ltp < 0.50:
             return None  # Skip near-zero illiquid premiums (e.g., 0.05)
@@ -912,6 +957,11 @@ class FnOEngine:
                 sl = round_to_tick(min(ltp * 0.85, ltp - tick), tick)   # -15% SL
                 t1 = round_to_tick(ltp * 1.20, tick)                    # +20% T1 (1.33R)
                 t2 = round_to_tick(ltp * 1.38, tick)                    # +38% T2 (2.53R)
+            elif intraday_capped:
+                # Same-day square-off session: tighter SWING stops/targets so moves don't stall below +35%
+                sl = round_to_tick(min(ltp * 0.82, ltp - tick), tick)   # -18% SL
+                t1 = round_to_tick(ltp * 1.25, tick)                    # +25% T1 (1.39R)
+                t2 = round_to_tick(ltp * 1.50, tick)                    # +50% T2 (2.78R)
             else:
                 sl = round_to_tick(min(ltp * 0.72, ltp - tick), tick)   # -28% SL
                 t1 = round_to_tick(ltp * 1.35, tick)                    # +35% T1
@@ -944,4 +994,5 @@ class FnOEngine:
             confluence_score=confluence_score,
             grade=grade,
             reasons=reasons,
+            data_source=str(oc.data_source or ""),
         )

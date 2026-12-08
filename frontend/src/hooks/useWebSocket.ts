@@ -7,23 +7,36 @@ import type {
   LiveTick,
   PortfolioSnapshot,
   Position,
+  TradingEnvironmentSummary,
 } from '../types/trading';
 import { formatCurrency } from '../lib/utils';
 
 interface WsPayload {
-  type: 'portfolio' | 'positions' | 'bot_status' | 'logs' | 'ticks' | 'pong' | string;
+  type:
+    | 'portfolio'
+    | 'positions'
+    | 'bot_status'
+    | 'logs'
+    | 'ticks'
+    | 'environments'
+    | 'pong'
+    | string;
   data: unknown;
 }
 
-function resolveWebSocketUrl(): string {
+function resolveWebSocketUrl(envId: string): string {
   const custom = import.meta.env.VITE_WS_URL as string | undefined;
-  if (custom) return custom;
-  const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-  return `${protocol}//${window.location.host}/ws/live`;
+  const base = custom
+    ? custom
+    : `${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${window.location.host}/ws/live`;
+  const sep = base.includes('?') ? '&' : '?';
+  return `${base}${sep}env=${encodeURIComponent(envId)}`;
 }
 
 export function useWebSocket(): void {
   const queryClient = useQueryClient();
+  const activeEnv = useStore((s) => s.activeEnv);
+  const setEnvironments = useStore((s) => s.setEnvironments);
   const setPortfolio = useStore((s) => s.setPortfolio);
   const setPositions = useStore((s) => s.setPositions);
   const setBotStatus = useStore((s) => s.setBotStatus);
@@ -36,6 +49,8 @@ export function useWebSocket(): void {
   const prevOpenIdsRef = useRef<Set<number> | null>(null);
   const prevClosedCountRef = useRef<number | null>(null);
   const prevTopLogKeyRef = useRef<string | null>(null);
+  const lastMessageAtRef = useRef<number>(0);
+  const hasConnectedOnceRef = useRef<boolean>(false);
 
   useEffect(() => {
     let ws: WebSocket | null = null;
@@ -43,11 +58,29 @@ export function useWebSocket(): void {
     let pingTimer: number | null = null;
     let isDisposed = false;
     let retryAttempt = 0;
+    let lastResumeRefreshAt = 0;
+
+    prevOpenIdsRef.current = null;
+    prevClosedCountRef.current = null;
+    prevTopLogKeyRef.current = null;
+
+    const refreshActiveQueries = () => {
+      queryClient.invalidateQueries({ queryKey: ['environments'] });
+      queryClient.invalidateQueries({ queryKey: ['market', 'indices'] });
+      queryClient.invalidateQueries({ queryKey: ['portfolio', activeEnv] });
+      queryClient.invalidateQueries({ queryKey: ['positions', 'open', activeEnv] });
+      queryClient.invalidateQueries({ queryKey: ['positions', 'closed', activeEnv] });
+      queryClient.invalidateQueries({ queryKey: ['orders', activeEnv] });
+      queryClient.invalidateQueries({ queryKey: ['stats', activeEnv] });
+      queryClient.invalidateQueries({ queryKey: ['equity-curve', activeEnv] });
+      queryClient.invalidateQueries({ queryKey: ['bot', 'status', activeEnv] });
+      queryClient.invalidateQueries({ queryKey: ['bot', 'logs', activeEnv] });
+    };
 
     const connect = () => {
       if (isDisposed) return;
 
-      const url = resolveWebSocketUrl();
+      const url = resolveWebSocketUrl(activeEnv);
       try {
         ws = new WebSocket(url);
       } catch {
@@ -58,8 +91,15 @@ export function useWebSocket(): void {
 
       ws.onopen = () => {
         if (isDisposed) return;
+        const wasReconnect = hasConnectedOnceRef.current;
+        hasConnectedOnceRef.current = true;
         retryAttempt = 0;
+        lastMessageAtRef.current = Date.now();
         setWsConnected(true, false);
+
+        if (wasReconnect) {
+          refreshActiveQueries();
+        }
 
         if (pingTimer !== null) window.clearInterval(pingTimer);
         pingTimer = window.setInterval(() => {
@@ -71,6 +111,7 @@ export function useWebSocket(): void {
 
       ws.onmessage = (event) => {
         if (isDisposed) return;
+        lastMessageAtRef.current = Date.now();
         try {
           const msg = JSON.parse(event.data) as WsPayload;
           touchWsUpdate();
@@ -79,7 +120,7 @@ export function useWebSocket(): void {
             case 'portfolio': {
               const snap = msg.data as PortfolioSnapshot;
               setPortfolio(snap);
-              queryClient.setQueryData(['portfolio'], snap);
+              queryClient.setQueryData(['portfolio', activeEnv], snap);
               break;
             }
             case 'positions': {
@@ -93,7 +134,7 @@ export function useWebSocket(): void {
                   if (!prevOpenIdsRef.current.has(pos.id)) {
                     openedNewPosition = true;
                     addToast({
-                      title: `Position Opened: ${pos.symbol}`,
+                      title: `[${activeEnv.toUpperCase()}] Opened: ${pos.symbol}`,
                       description: `${pos.side} ${pos.quantity} @ ${formatCurrency(pos.entry_price)}`,
                       variant: 'info',
                     });
@@ -103,7 +144,7 @@ export function useWebSocket(): void {
               prevOpenIdsRef.current = new Set(openList.map((p) => p.id));
 
               if (openedNewPosition) {
-                queryClient.invalidateQueries({ queryKey: ['orders'] });
+                queryClient.invalidateQueries({ queryKey: ['orders', activeEnv] });
               }
 
               if (
@@ -112,25 +153,25 @@ export function useWebSocket(): void {
               ) {
                 const diff = closedCount - prevClosedCountRef.current;
                 addToast({
-                  title: `${diff} Trade${diff > 1 ? 's' : ''} Closed`,
+                  title: `[${activeEnv.toUpperCase()}] ${diff} Trade${diff > 1 ? 's' : ''} Closed`,
                   description: 'Portfolio & execution ledger updated live.',
                   variant: 'profit',
                 });
-                queryClient.invalidateQueries({ queryKey: ['positions', 'closed'] });
-                queryClient.invalidateQueries({ queryKey: ['orders'] });
-                queryClient.invalidateQueries({ queryKey: ['stats'] });
-                queryClient.invalidateQueries({ queryKey: ['equity-curve'] });
+                queryClient.invalidateQueries({ queryKey: ['positions', 'closed', activeEnv] });
+                queryClient.invalidateQueries({ queryKey: ['orders', activeEnv] });
+                queryClient.invalidateQueries({ queryKey: ['stats', activeEnv] });
+                queryClient.invalidateQueries({ queryKey: ['equity-curve', activeEnv] });
               }
               prevClosedCountRef.current = closedCount;
 
               setPositions(openList, closedCount);
-              queryClient.setQueryData(['positions', 'open'], openList);
+              queryClient.setQueryData(['positions', 'open', activeEnv], openList);
               break;
             }
             case 'bot_status': {
               const status = msg.data as BotStatus;
               setBotStatus(status);
-              queryClient.setQueryData(['bot', 'status'], status);
+              queryClient.setQueryData(['bot', 'status', activeEnv], status);
               break;
             }
             case 'logs': {
@@ -146,12 +187,12 @@ export function useWebSocket(): void {
                   top.level === 'TRADE'
                 ) {
                   addToast({
-                    title: 'AutoTrader Trade Event',
+                    title: `AutoTrader (${activeEnv.toUpperCase()}) Trade Event`,
                     description: top.message,
                     variant: 'profit',
                   });
-                  queryClient.invalidateQueries({ queryKey: ['orders'] });
-                  queryClient.invalidateQueries({ queryKey: ['positions', 'closed'] });
+                  queryClient.invalidateQueries({ queryKey: ['orders', activeEnv] });
+                  queryClient.invalidateQueries({ queryKey: ['positions', 'closed', activeEnv] });
                 }
                 prevTopLogKeyRef.current = topKey;
               }
@@ -161,6 +202,16 @@ export function useWebSocket(): void {
             case 'ticks': {
               const tickMap = (msg.data ?? {}) as Record<string, LiveTick>;
               setTicks(tickMap);
+              break;
+            }
+            case 'environments': {
+              const envList = Array.isArray(msg.data)
+                ? (msg.data as TradingEnvironmentSummary[])
+                : [];
+              if (envList.length > 0) {
+                setEnvironments(envList);
+                queryClient.setQueryData(['environments'], envList);
+              }
               break;
             }
             default:
@@ -199,8 +250,39 @@ export function useWebSocket(): void {
 
     connect();
 
+    const handleResume = () => {
+      if (isDisposed || document.visibilityState === 'hidden') return;
+      const now = Date.now();
+      if (now - lastResumeRefreshAt > 4000) {
+        lastResumeRefreshAt = now;
+        refreshActiveQueries();
+      }
+      const wsStale =
+        !ws ||
+        ws.readyState !== WebSocket.OPEN ||
+        (lastMessageAtRef.current > 0 && now - lastMessageAtRef.current > 7000);
+      if (wsStale) {
+        retryAttempt = 0;
+        if (reconnectTimer !== null) {
+          window.clearTimeout(reconnectTimer);
+          reconnectTimer = null;
+        }
+        if (ws) {
+          ws.onclose = null;
+          ws.close();
+          ws = null;
+        }
+        connect();
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleResume);
+    window.addEventListener('focus', handleResume);
+
     return () => {
       isDisposed = true;
+      document.removeEventListener('visibilitychange', handleResume);
+      window.removeEventListener('focus', handleResume);
       if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
       if (pingTimer !== null) window.clearInterval(pingTimer);
       if (ws) {
@@ -210,9 +292,11 @@ export function useWebSocket(): void {
       setWsConnected(false, false);
     };
   }, [
+    activeEnv,
     addToast,
     queryClient,
     setBotStatus,
+    setEnvironments,
     setLogs,
     setPortfolio,
     setPositions,

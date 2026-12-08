@@ -94,13 +94,13 @@ export function DataTable<T>({
 
   if (loading) {
     return (
-      <div className={cn('rounded-xl border border-[#2d3748] bg-[#1a1f2e] overflow-hidden', className)}>
-        <div className="border-b border-[#2d3748] bg-[#111827] px-4 py-3 flex gap-4">
+      <div className={cn('rounded-xl border border-border bg-bg-card overflow-hidden', className)}>
+        <div className="border-b border-border bg-bg-secondary px-4 py-3 flex gap-4">
           {columns.slice(0, 6).map((c) => (
             <div key={c.key} className="skeleton h-3.5 w-20 rounded" />
           ))}
         </div>
-        <div className="divide-y divide-[#2d3748]/60 p-3 space-y-3">
+        <div className="divide-y divide-border/60 p-3 space-y-3">
           {Array.from({ length: 5 }).map((_, idx) => (
             <div key={idx} className="flex items-center justify-between gap-4 py-1.5">
               {columns.slice(0, 6).map((c) => (
@@ -114,20 +114,20 @@ export function DataTable<T>({
   }
 
   return (
-    <div className={cn('rounded-xl border border-[#2d3748] bg-[#1a1f2e] overflow-hidden', className)}>
+    <div className={cn('rounded-xl border border-border bg-bg-card overflow-hidden', className)}>
       {searchable && (
-        <div className="flex items-center justify-between gap-3 border-b border-[#2d3748] bg-[#111827]/70 px-4 py-2.5">
+        <div className="flex items-center justify-between gap-3 border-b border-border bg-bg-secondary/70 px-4 py-2.5">
           <div className="relative w-full max-w-xs">
-            <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#64748b]" />
+            <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-text-muted" />
             <input
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               placeholder={searchPlaceholder}
-              className="w-full rounded-lg border border-[#2d3748] bg-[#0a0e17] py-1.5 pl-8 pr-3 text-xs text-[#f8fafc] placeholder-[#64748b] focus:border-[#4ecdc4] focus:outline-none"
+              className="w-full rounded-lg border border-border bg-bg-primary py-1.5 pl-8 pr-3 text-xs text-text-primary placeholder-text-muted focus:border-accent focus:outline-none"
             />
           </div>
-          <span className="text-xs text-[#64748b] tabular-nums">
+          <span className="text-xs text-text-muted tabular-nums">
             {sortedData.length} {sortedData.length === 1 ? 'row' : 'rows'}
           </span>
         </div>
@@ -135,16 +135,16 @@ export function DataTable<T>({
 
       {sortedData.length === 0 ? (
         <div className="flex flex-col items-center justify-center py-12 px-4 text-center">
-          <div className="flex h-11 w-11 items-center justify-center rounded-full border border-[#2d3748] bg-[#111827] text-[#64748b] mb-3">
+          <div className="flex h-11 w-11 items-center justify-center rounded-full border border-border bg-bg-secondary text-text-muted mb-3">
             <Inbox className="h-5 w-5" />
           </div>
-          <p className="text-sm font-semibold text-[#f8fafc]">{emptyTitle}</p>
-          <p className="mt-1 text-xs text-[#94a3b8] max-w-md">{emptyDescription}</p>
+          <p className="text-sm font-semibold text-text-primary">{emptyTitle}</p>
+          <p className="mt-1 text-xs text-text-secondary max-w-md">{emptyDescription}</p>
         </div>
       ) : (
         <div className={cn('overflow-auto', maxHeightClass)}>
           <table className="w-full border-collapse text-left text-xs">
-            <thead className="sticky top-0 z-10 bg-[#111827] text-[#94a3b8] shadow-[0_1px_0_0_#2d3748]">
+            <thead className="sticky top-0 z-10 bg-bg-secondary text-text-secondary shadow-[0_1px_0_0_var(--color-border)]">
               <tr>
                 {columns.map((col) => {
                   const isSortable = col.sortable !== false;
@@ -155,7 +155,7 @@ export function DataTable<T>({
                       onClick={() => handleSort(col)}
                       className={cn(
                         'px-3.5 py-3 font-semibold uppercase tracking-wider text-[11px] whitespace-nowrap select-none',
-                        isSortable && 'cursor-pointer hover:text-[#f8fafc] transition-colors',
+                        isSortable && 'cursor-pointer hover:text-text-primary transition-colors',
                         col.align === 'right' && 'text-right',
                         col.align === 'center' && 'text-center',
                         col.widthClass
@@ -170,12 +170,12 @@ export function DataTable<T>({
                       >
                         <span>{col.header}</span>
                         {isSortable && (
-                          <span className="text-[#64748b]">
+                          <span className="text-text-muted">
                             {isActive ? (
                               sortDir === 'asc' ? (
-                                <ArrowUp className="h-3 w-3 text-[#4ecdc4]" />
+                                <ArrowUp className="h-3 w-3 text-accent" />
                               ) : (
-                                <ArrowDown className="h-3 w-3 text-[#4ecdc4]" />
+                                <ArrowDown className="h-3 w-3 text-accent" />
                               )
                             ) : (
                               <ArrowUpDown className="h-3 w-3 opacity-50" />
@@ -188,13 +188,13 @@ export function DataTable<T>({
                 })}
               </tr>
             </thead>
-            <tbody className="divide-y divide-[#2d3748]/50">
+            <tbody className="divide-y divide-border/50">
               {sortedData.map((row, idx) => (
                 <tr
                   key={rowKey(row, idx)}
                   onClick={onRowClick ? () => onRowClick(row) : undefined}
                   className={cn(
-                    'odd:bg-[#1a1f2e]/50 even:bg-[#111827]/40 hover:bg-[#242b3d] transition-colors',
+                    'odd:bg-bg-card/50 even:bg-bg-secondary/40 hover:bg-bg-hover transition-colors',
                     onRowClick && 'cursor-pointer'
                   )}
                 >
@@ -207,11 +207,11 @@ export function DataTable<T>({
                           'px-3.5 py-2.5 whitespace-nowrap tabular-nums',
                           col.align === 'right' && 'text-right',
                           col.align === 'center' && 'text-center',
-                          tone === 'profit' && 'text-[#00d4aa] font-semibold',
-                          tone === 'loss' && 'text-[#ff6b6b] font-semibold',
-                          tone === 'warning' && 'text-[#ffd93d] font-medium',
-                          tone === 'muted' && 'text-[#94a3b8]',
-                          tone === 'default' && 'text-[#f8fafc]'
+                          tone === 'profit' && 'text-profit font-semibold',
+                          tone === 'loss' && 'text-loss font-semibold',
+                          tone === 'warning' && 'text-warning font-medium',
+                          tone === 'muted' && 'text-text-secondary',
+                          tone === 'default' && 'text-text-primary'
                         )}
                       >
                         {col.render(row, idx)}

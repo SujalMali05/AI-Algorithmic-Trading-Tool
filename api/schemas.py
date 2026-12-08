@@ -206,6 +206,7 @@ class AutoTraderConfigSchema(BaseModel):
     fno_max_one_per_underlying: bool = True
     enable_index_breadth: bool = True
     fno_intraday_square_off: bool = True
+    max_trade_capital_pct: float = 50.0
 
 
 class AutoTraderConfigUpdate(BaseModel):
@@ -225,6 +226,7 @@ class AutoTraderConfigUpdate(BaseModel):
     fno_max_one_per_underlying: Optional[bool] = None
     enable_index_breadth: Optional[bool] = None
     fno_intraday_square_off: Optional[bool] = None
+    max_trade_capital_pct: Optional[float] = Field(default=None, ge=10.0, le=100.0)
 
     @field_validator("active_categories")
     @classmethod
@@ -627,3 +629,24 @@ class BacktestResponse(BaseModel):
     max_consecutive_losses: int
     trades: List[BacktestTradeItem] = Field(default_factory=list)
     equity_curve: List[BacktestEquityPoint] = Field(default_factory=list)
+
+
+class TradingEnvironmentSummary(BaseModel):
+    id: str
+    label: str
+    short_label: str
+    initial_capital: float
+    total_value: float
+    cash: float
+    total_pnl: float
+    total_pnl_pct: float
+    num_open_positions: int
+    num_closed_trades: int
+    win_rate: float
+    bot_running: bool
+    cycles: int
+    daily_trades: int
+    min_grade: str
+    timeframe: str
+    lots_per_fno_trade: int
+    mis_leverage: int

@@ -39,7 +39,8 @@ const QUICK_SYMBOLS = [
 export function PaperTrading() {
   const wsPortfolio = useStore((s) => s.portfolio);
   const wsOpenPositions = useStore((s) => s.openPositions);
-  const wsConnected = useStore((s) => s.wsConnected);
+  const wsPositionsReceived = useStore((s) => s.wsPositionsReceived);
+  const wsPortfolioReceived = useStore((s) => s.wsPortfolioReceived);
   const simPositions = useStore((s) => s.simPositions);
   const simOrders = useStore((s) => s.simOrders);
   const simCashDelta = useStore((s) => s.simCashDelta);
@@ -54,10 +55,10 @@ export function PaperTrading() {
   const { data: restOpenPositions, isLoading: openLoading } = useOpenPositions();
   const { data: restOrders = [], isLoading: ordersLoading } = useOrders(100);
 
-  const portfolio = wsPortfolio ?? restPortfolio ?? null;
+  const portfolio = (wsPortfolioReceived ? wsPortfolio : null) ?? restPortfolio ?? wsPortfolio ?? null;
   const backendPositions = useMemo(
-    () => (wsOpenPositions.length > 0 || wsConnected ? wsOpenPositions : (restOpenPositions ?? [])),
-    [restOpenPositions, wsConnected, wsOpenPositions]
+    () => (wsPositionsReceived ? wsOpenPositions : (restOpenPositions ?? [])),
+    [restOpenPositions, wsOpenPositions, wsPositionsReceived]
   );
 
   const liveSimPositions = simPositions;
@@ -195,7 +196,7 @@ export function PaperTrading() {
       render: (row) => (
         <div className="flex items-center gap-2">
           <StatusBadge label={row.position_type} />
-          <span className="font-bold text-[#f8fafc]">{row.symbol}</span>
+          <span className="font-bold text-text-primary">{row.symbol}</span>
           {row.is_simulated && <StatusBadge label="SANDBOX" variant="purple" />}
         </div>
       ),
@@ -266,8 +267,8 @@ export function PaperTrading() {
           className={cn(
             'inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition-colors cursor-pointer',
             row.is_simulated
-              ? 'border-[#ff6b6b]/50 bg-[#ff6b6b]/15 text-[#ff6b6b] hover:bg-[#ff6b6b]/25'
-              : 'border-[#2d3748] bg-[#111827] text-[#94a3b8] hover:border-[#ffd93d]/50 hover:text-[#ffd93d]'
+              ? 'border-loss/50 bg-loss/15 text-loss hover:bg-loss/25'
+              : 'border-border bg-bg-secondary text-text-secondary hover:border-warning/50 hover:text-warning'
           )}
         >
           <XCircle className="h-3 w-3" />
@@ -289,7 +290,7 @@ export function PaperTrading() {
       header: 'Symbol',
       render: (row) => (
         <div className="flex items-center gap-2">
-          <span className="font-bold text-[#f8fafc]">{row.symbol}</span>
+          <span className="font-bold text-text-primary">{row.symbol}</span>
           {row.is_simulated && <StatusBadge label="SANDBOX" variant="purple" />}
         </div>
       ),
@@ -382,18 +383,18 @@ export function PaperTrading() {
       {/* Main Grid: Order Form + Open Positions */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-5">
         {/* Manual Order Form */}
-        <div className="xl:col-span-4 rounded-xl border border-[#2d3748] bg-[#1a1f2e] p-5 shadow-lg">
+        <div className="xl:col-span-4 rounded-xl border border-border bg-bg-card p-5 shadow-lg">
           <div className="flex items-center justify-between mb-4">
             <div>
-              <h2 className="text-sm font-bold text-[#f8fafc]">Manual Paper Order</h2>
-              <p className="text-xs text-[#94a3b8]">Fetch live LTP & simulate order execution</p>
+              <h2 className="text-sm font-bold text-text-primary">Manual Paper Order</h2>
+              <p className="text-xs text-text-secondary">Fetch live LTP & simulate order execution</p>
             </div>
             {simPositions.length + simOrders.length > 0 && (
               <button
                 type="button"
                 onClick={clearSimulatedData}
                 title="Clear local sandbox orders"
-                className="inline-flex items-center gap-1 rounded-lg border border-[#2d3748] bg-[#111827] px-2.5 py-1 text-[11px] text-[#94a3b8] hover:text-[#ff6b6b] cursor-pointer"
+                className="inline-flex items-center gap-1 rounded-lg border border-border bg-bg-secondary px-2.5 py-1 text-[11px] text-text-secondary hover:text-loss cursor-pointer"
               >
                 <Trash2 className="h-3 w-3" />
                 Reset Sim
@@ -414,8 +415,8 @@ export function PaperTrading() {
                 className={cn(
                   'rounded-md border px-2 py-1 text-[10px] font-semibold transition-colors cursor-pointer',
                   symbol === sym
-                    ? 'border-[#4ecdc4] bg-[#4ecdc4]/15 text-[#4ecdc4]'
-                    : 'border-[#2d3748] bg-[#111827] text-[#94a3b8] hover:text-[#f8fafc]'
+                    ? 'border-accent bg-accent/15 text-accent'
+                    : 'border-border bg-bg-secondary text-text-secondary hover:text-text-primary'
                 )}
               >
                 {sym.replace('.NS', '')}
@@ -426,23 +427,23 @@ export function PaperTrading() {
           <form onSubmit={handleSubmitOrder} className="space-y-3.5">
             {/* Symbol + Fetch LTP */}
             <div>
-              <label className="block text-[11px] text-[#94a3b8] mb-1">Symbol</label>
+              <label className="block text-[11px] text-text-secondary mb-1">Symbol</label>
               <div className="flex gap-2">
                 <div className="relative flex-1">
-                  <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#64748b]" />
+                  <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-text-muted" />
                   <input
                     type="text"
                     value={symbol}
                     onChange={(e) => setSymbol(e.target.value.toUpperCase())}
                     placeholder="RELIANCE.NS"
-                    className="h-9 w-full rounded-lg border border-[#2d3748] bg-[#111827] pl-8 pr-3 text-xs font-semibold text-[#f8fafc] focus:border-[#4ecdc4] focus:outline-none"
+                    className="h-9 w-full rounded-lg border border-border bg-bg-secondary pl-8 pr-3 text-xs font-semibold text-text-primary focus:border-accent focus:outline-none"
                   />
                 </div>
                 <button
                   type="button"
                   onClick={() => void handleFetchLtp()}
                   disabled={fetchingQuote}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-[#4ecdc4]/45 bg-[#4ecdc4]/10 px-3 text-xs font-bold text-[#4ecdc4] hover:bg-[#4ecdc4]/20 disabled:opacity-50 cursor-pointer"
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-accent/45 bg-accent/10 px-3 text-xs font-bold text-accent hover:bg-accent/20 disabled:opacity-50 cursor-pointer"
                 >
                   <RefreshCw className={cn('h-3.5 w-3.5', fetchingQuote && 'animate-spin')} />
                   LTP
@@ -452,7 +453,7 @@ export function PaperTrading() {
 
             {/* Side Toggle */}
             <div>
-              <label className="block text-[11px] text-[#94a3b8] mb-1">Direction</label>
+              <label className="block text-[11px] text-text-secondary mb-1">Direction</label>
               <div className="grid grid-cols-2 gap-2">
                 <button
                   type="button"
@@ -460,8 +461,8 @@ export function PaperTrading() {
                   className={cn(
                     'flex items-center justify-center gap-1.5 rounded-lg border py-2 text-xs font-bold transition-all cursor-pointer',
                     side === 'LONG'
-                      ? 'border-[#00d4aa] bg-[#00d4aa]/20 text-[#00d4aa]'
-                      : 'border-[#2d3748] bg-[#111827] text-[#94a3b8]'
+                      ? 'border-profit bg-profit/20 text-profit'
+                      : 'border-border bg-bg-secondary text-text-secondary'
                   )}
                 >
                   <ArrowUpCircle className="h-3.5 w-3.5" />
@@ -473,8 +474,8 @@ export function PaperTrading() {
                   className={cn(
                     'flex items-center justify-center gap-1.5 rounded-lg border py-2 text-xs font-bold transition-all cursor-pointer',
                     side === 'SHORT'
-                      ? 'border-[#ff6b6b] bg-[#ff6b6b]/20 text-[#ff6b6b]'
-                      : 'border-[#2d3748] bg-[#111827] text-[#94a3b8]'
+                      ? 'border-loss bg-loss/20 text-loss'
+                      : 'border-border bg-bg-secondary text-text-secondary'
                   )}
                 >
                   <ArrowDownCircle className="h-3.5 w-3.5" />
@@ -486,10 +487,10 @@ export function PaperTrading() {
             {/* Quantity + Price */}
             <div className="grid grid-cols-2 gap-3">
               <div>
-                <label className="block text-[11px] text-[#94a3b8] mb-1">
+                <label className="block text-[11px] text-text-secondary mb-1">
                   Quantity{' '}
                   {detectedFnoLot ? (
-                    <span className="text-[#4ecdc4]">
+                    <span className="text-accent">
                       ({quantity % detectedFnoLot === 0 ? `${quantity / detectedFnoLot} lot(s)` : 'Must be'} × {detectedFnoLot})
                     </span>
                   ) : null}
@@ -501,15 +502,15 @@ export function PaperTrading() {
                   value={quantity}
                   onChange={(e) => setQuantity(Math.max(1, Number(e.target.value) || 1))}
                   className={cn(
-                    'h-9 w-full rounded-lg border bg-[#111827] px-3 text-xs text-[#f8fafc] focus:outline-none tabular-nums',
+                    'h-9 w-full rounded-lg border bg-bg-secondary px-3 text-xs text-text-primary focus:outline-none tabular-nums',
                     detectedFnoLot && quantity % detectedFnoLot !== 0
-                      ? 'border-[#ff6b6b] focus:border-[#ff6b6b]'
-                      : 'border-[#2d3748] focus:border-[#4ecdc4]'
+                      ? 'border-loss focus:border-loss'
+                      : 'border-border focus:border-accent'
                   )}
                 />
               </div>
               <div>
-                <label className="block text-[11px] text-[#94a3b8] mb-1">Price (₹)</label>
+                <label className="block text-[11px] text-text-secondary mb-1">Price (₹)</label>
                 <input
                   type="number"
                   step="0.05"
@@ -517,7 +518,7 @@ export function PaperTrading() {
                   value={price}
                   onChange={(e) => setPrice(e.target.value)}
                   placeholder="Click LTP"
-                  className="h-9 w-full rounded-lg border border-[#2d3748] bg-[#111827] px-3 text-xs text-[#f8fafc] focus:border-[#4ecdc4] focus:outline-none tabular-nums"
+                  className="h-9 w-full rounded-lg border border-border bg-bg-secondary px-3 text-xs text-text-primary focus:border-accent focus:outline-none tabular-nums"
                 />
               </div>
             </div>
@@ -525,7 +526,7 @@ export function PaperTrading() {
             {/* Stop Loss + Targets */}
             <div className="grid grid-cols-2 gap-3">
               <div>
-                <label className="block text-[11px] text-[#94a3b8] mb-1">Stop Loss (₹)</label>
+                <label className="block text-[11px] text-text-secondary mb-1">Stop Loss (₹)</label>
                 <input
                   type="number"
                   step="0.05"
@@ -533,11 +534,11 @@ export function PaperTrading() {
                   value={stopLoss}
                   onChange={(e) => setStopLoss(e.target.value)}
                   placeholder="Optional"
-                  className="h-9 w-full rounded-lg border border-[#2d3748] bg-[#111827] px-3 text-xs text-[#f8fafc] focus:border-[#ff6b6b] focus:outline-none tabular-nums"
+                  className="h-9 w-full rounded-lg border border-border bg-bg-secondary px-3 text-xs text-text-primary focus:border-loss focus:outline-none tabular-nums"
                 />
               </div>
               <div>
-                <label className="block text-[11px] text-[#94a3b8] mb-1">Target 1 (₹)</label>
+                <label className="block text-[11px] text-text-secondary mb-1">Target 1 (₹)</label>
                 <input
                   type="number"
                   step="0.05"
@@ -545,11 +546,11 @@ export function PaperTrading() {
                   value={target1}
                   onChange={(e) => setTarget1(e.target.value)}
                   placeholder="1.5R"
-                  className="h-9 w-full rounded-lg border border-[#2d3748] bg-[#111827] px-3 text-xs text-[#f8fafc] focus:border-[#00d4aa] focus:outline-none tabular-nums"
+                  className="h-9 w-full rounded-lg border border-border bg-bg-secondary px-3 text-xs text-text-primary focus:border-profit focus:outline-none tabular-nums"
                 />
               </div>
               <div>
-                <label className="block text-[11px] text-[#94a3b8] mb-1">Target 2 (₹)</label>
+                <label className="block text-[11px] text-text-secondary mb-1">Target 2 (₹)</label>
                 <input
                   type="number"
                   step="0.05"
@@ -557,11 +558,11 @@ export function PaperTrading() {
                   value={target2}
                   onChange={(e) => setTarget2(e.target.value)}
                   placeholder="2.5R"
-                  className="h-9 w-full rounded-lg border border-[#2d3748] bg-[#111827] px-3 text-xs text-[#f8fafc] focus:border-[#00d4aa] focus:outline-none tabular-nums"
+                  className="h-9 w-full rounded-lg border border-border bg-bg-secondary px-3 text-xs text-text-primary focus:border-profit focus:outline-none tabular-nums"
                 />
               </div>
               <div>
-                <label className="block text-[11px] text-[#94a3b8] mb-1">Target 3 (₹)</label>
+                <label className="block text-[11px] text-text-secondary mb-1">Target 3 (₹)</label>
                 <input
                   type="number"
                   step="0.05"
@@ -569,24 +570,24 @@ export function PaperTrading() {
                   value={target3}
                   onChange={(e) => setTarget3(e.target.value)}
                   placeholder="4.0R"
-                  className="h-9 w-full rounded-lg border border-[#2d3748] bg-[#111827] px-3 text-xs text-[#f8fafc] focus:border-[#00d4aa] focus:outline-none tabular-nums"
+                  className="h-9 w-full rounded-lg border border-border bg-bg-secondary px-3 text-xs text-text-primary focus:border-profit focus:outline-none tabular-nums"
                 />
               </div>
             </div>
 
             {/* Order Preview Box */}
-            <div className="rounded-lg border border-[#2d3748] bg-[#111827] p-3 text-xs space-y-1.5 tabular-nums">
+            <div className="rounded-lg border border-border bg-bg-secondary p-3 text-xs space-y-1.5 tabular-nums">
               <div className="flex justify-between">
-                <span className="text-[#94a3b8]">Order Value</span>
-                <span className="font-bold text-[#f8fafc]">{formatCurrency(orderValue)}</span>
+                <span className="text-text-secondary">Order Value</span>
+                <span className="font-bold text-text-primary">{formatCurrency(orderValue)}</span>
               </div>
               <div className="flex justify-between">
-                <span className="text-[#94a3b8]">Est. Brokerage (0.03%)</span>
-                <span className="text-[#94a3b8]">{formatCurrency(brokerageEst)}</span>
+                <span className="text-text-secondary">Est. Brokerage (0.03%)</span>
+                <span className="text-text-secondary">{formatCurrency(brokerageEst)}</span>
               </div>
               <div className="flex justify-between">
-                <span className="text-[#94a3b8]">Risk at Stop Loss</span>
-                <span className="font-semibold text-[#ffd93d]">{formatCurrency(riskAmount)}</span>
+                <span className="text-text-secondary">Risk at Stop Loss</span>
+                <span className="font-semibold text-warning">{formatCurrency(riskAmount)}</span>
               </div>
             </div>
 
@@ -594,10 +595,10 @@ export function PaperTrading() {
               type="submit"
               disabled={placeManualOrder.isPending}
               className={cn(
-                'w-full rounded-xl py-2.5 text-xs font-bold text-[#0a0e17] shadow-lg transition-all cursor-pointer disabled:opacity-60',
+                'w-full rounded-xl py-2.5 text-xs font-bold text-on-solid shadow-lg transition-all cursor-pointer disabled:opacity-60',
                 side === 'LONG'
-                  ? 'bg-[#00d4aa] hover:bg-[#00e6b8] shadow-[#00d4aa]/20'
-                  : 'bg-[#ff6b6b] hover:bg-[#ff5252] shadow-[#ff6b6b]/20'
+                  ? 'bg-profit hover:bg-profit-hover shadow-profit/20'
+                  : 'bg-loss hover:bg-loss-hover shadow-loss/20'
               )}
             >
               {placeManualOrder.isPending
@@ -605,8 +606,8 @@ export function PaperTrading() {
                 : `Place ${side === 'LONG' ? 'BUY' : 'SELL'} Paper Order`}
             </button>
 
-            <div className="flex items-start gap-2 rounded-lg border border-[#2d3748] bg-[#0a0e17]/70 p-2.5 text-[11px] text-[#94a3b8]">
-              <Info className="h-3.5 w-3.5 text-[#4ecdc4] shrink-0 mt-0.5" />
+            <div className="flex items-start gap-2 rounded-lg border border-border bg-bg-primary/70 p-2.5 text-[11px] text-text-secondary">
+              <Info className="h-3.5 w-3.5 text-accent shrink-0 mt-0.5" />
               <span>
                 Orders execute in your SQLite-backed PaperTrader ledger with 0.03% simulated brokerage and real-time mark-to-market tracking. Zero real exchange orders are sent.
               </span>
@@ -619,10 +620,10 @@ export function PaperTrading() {
           <div className="space-y-3">
             <div className="flex items-center justify-between">
               <div>
-                <h2 className="text-sm font-bold text-[#f8fafc]">
+                <h2 className="text-sm font-bold text-text-primary">
                   Open Positions ({combinedOpenPositions.length})
                 </h2>
-                <p className="text-xs text-[#94a3b8]">
+                <p className="text-xs text-text-secondary">
                   Active paper trades with live mark-to-market P&L
                 </p>
               </div>
@@ -641,10 +642,10 @@ export function PaperTrading() {
 
           <div className="space-y-3">
             <div>
-              <h2 className="text-sm font-bold text-[#f8fafc]">
+              <h2 className="text-sm font-bold text-text-primary">
                 Recent Orders ({combinedOrders.length})
               </h2>
-              <p className="text-xs text-[#94a3b8]">Latest order executions and closures</p>
+              <p className="text-xs text-text-secondary">Latest order executions and closures</p>
             </div>
 
             <DataTable

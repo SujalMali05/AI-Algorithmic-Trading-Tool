@@ -5,6 +5,19 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <title>AlgoTrade AI — Autonomous Trading Terminal</title>
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('algotrade_theme_v1');
+          var theme = t === 'light' ? 'light' : 'dark';
+          var root = document.documentElement;
+          root.classList.toggle('light', theme === 'light');
+          root.classList.toggle('dark', theme === 'dark');
+          root.dataset.theme = theme;
+          root.style.colorScheme = theme;
+        } catch (e) {}
+      })();
+    </script>
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
@@ -12,7 +25,7 @@
       rel="stylesheet"
     />
   </head>
-  <body class="bg-[#0a0e17] text-[#f8fafc] antialiased selection:bg-[#4ecdc4]/30 selection:text-[#f8fafc]">
+  <body class="antialiased selection:bg-accent/30 selection:text-text-primary">
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>

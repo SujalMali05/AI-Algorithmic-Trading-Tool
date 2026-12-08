@@ -19,6 +19,7 @@ import {
 } from 'recharts';
 import { useRunBacktest } from '../hooks/useApi';
 import { cn, formatCompactCurrency, formatCurrency, formatPercent } from '../lib/utils';
+import { useChartTheme } from '../lib/theme';
 import { KPICard } from '../components/common/KPICard';
 import { DataTable, type DataTableColumn } from '../components/common/DataTable';
 import { StatusBadge } from '../components/common/StatusBadge';
@@ -44,6 +45,7 @@ const PERIODS = ['1mo', '3mo', '6mo', '1y', '2y'];
 const INTERVALS = ['15m', '1h', '1d'];
 
 export function Backtesting() {
+  const chartTheme = useChartTheme();
   const [symbol, setSymbol] = useState('RELIANCE.NS');
   const [period, setPeriod] = useState('6mo');
   const [interval, setInterval] = useState('1d');
@@ -75,7 +77,7 @@ export function Backtesting() {
       {
         key: 'entry_date',
         header: 'Entry Date',
-        render: (row) => <span className="text-[#94a3b8]">{row.entry_date}</span>,
+        render: (row) => <span className="text-text-secondary">{row.entry_date}</span>,
       },
       {
         key: 'entry_price',
@@ -86,7 +88,7 @@ export function Backtesting() {
       {
         key: 'exit_date',
         header: 'Exit Date',
-        render: (row) => <span className="text-[#94a3b8]">{row.exit_date}</span>,
+        render: (row) => <span className="text-text-secondary">{row.exit_date}</span>,
       },
       {
         key: 'exit_price',
@@ -108,7 +110,7 @@ export function Backtesting() {
           <span
             className={cn(
               'font-bold tabular-nums',
-              row.pnl >= 0 ? 'text-[#00d4aa]' : 'text-[#ff6b6b]'
+              row.pnl >= 0 ? 'text-profit' : 'text-loss'
             )}
           >
             {formatCurrency(row.pnl, true)}
@@ -123,7 +125,7 @@ export function Backtesting() {
           <span
             className={cn(
               'font-semibold tabular-nums',
-              row.pnl_pct >= 0 ? 'text-[#00d4aa]' : 'text-[#ff6b6b]'
+              row.pnl_pct >= 0 ? 'text-profit' : 'text-loss'
             )}
           >
             {formatPercent(row.pnl_pct)}
@@ -155,22 +157,22 @@ export function Backtesting() {
       {/* Parameters Bar */}
       <form
         onSubmit={handleSubmit}
-        className="rounded-xl border border-[#2d3748] bg-[#1a1f2e] p-5 shadow-lg space-y-4"
+        className="rounded-xl border border-border bg-bg-card p-5 shadow-lg space-y-4"
       >
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h2 className="text-base font-bold text-[#f8fafc] flex items-center gap-2">
-              <BarChart3 className="h-5 w-5 text-[#4ecdc4]" />
+            <h2 className="text-base font-bold text-text-primary flex items-center gap-2">
+              <BarChart3 className="h-5 w-5 text-accent" />
               Confluence Strategy Backtesting Studio
             </h2>
-            <p className="text-xs text-[#94a3b8]">
+            <p className="text-xs text-text-secondary">
               Candle-by-candle AutoTrader Confluence replay (15-pt MTF + Regime) with Target 1 partial profit-locking, breakeven lock, trailing stops, Reversal Guardian &amp; 0.03% brokerage
             </p>
           </div>
           <button
             type="submit"
             disabled={runBacktest.isPending}
-            className="inline-flex items-center gap-2 rounded-xl bg-gradient-to-r from-[#00d4aa] to-[#4ecdc4] px-5 py-2.5 text-xs font-extrabold text-[#0a0e17] hover:opacity-95 disabled:opacity-60 transition-opacity cursor-pointer"
+            className="inline-flex items-center gap-2 rounded-xl bg-gradient-to-r from-profit to-accent px-5 py-2.5 text-xs font-extrabold text-on-solid hover:opacity-95 disabled:opacity-60 transition-opacity cursor-pointer"
           >
             <Play className="h-4 w-4 fill-current" />
             {runBacktest.isPending ? 'Running Simulation...' : 'Run Backtest'}
@@ -179,25 +181,25 @@ export function Backtesting() {
 
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
           <div>
-            <label className="block text-[11px] font-semibold uppercase tracking-wider text-[#94a3b8] mb-1">
+            <label className="block text-[11px] font-semibold uppercase tracking-wider text-text-secondary mb-1">
               Symbol
             </label>
             <input
               type="text"
               value={symbol}
               onChange={(e) => setSymbol(e.target.value.toUpperCase())}
-              className="w-full rounded-lg border border-[#2d3748] bg-[#111827] px-3 py-2 text-xs font-bold text-[#f8fafc] focus:border-[#00d4aa] focus:outline-none"
+              className="w-full rounded-lg border border-border bg-bg-secondary px-3 py-2 text-xs font-bold text-text-primary focus:border-profit focus:outline-none"
             />
           </div>
 
           <div>
-            <label className="block text-[11px] font-semibold uppercase tracking-wider text-[#94a3b8] mb-1">
+            <label className="block text-[11px] font-semibold uppercase tracking-wider text-text-secondary mb-1">
               Lookback Period
             </label>
             <select
               value={period}
               onChange={(e) => setPeriod(e.target.value)}
-              className="w-full rounded-lg border border-[#2d3748] bg-[#111827] px-3 py-2 text-xs font-semibold text-[#f8fafc] focus:border-[#00d4aa] focus:outline-none"
+              className="w-full rounded-lg border border-border bg-bg-secondary px-3 py-2 text-xs font-semibold text-text-primary focus:border-profit focus:outline-none"
             >
               {PERIODS.map((p) => (
                 <option key={p} value={p}>
@@ -208,13 +210,13 @@ export function Backtesting() {
           </div>
 
           <div>
-            <label className="block text-[11px] font-semibold uppercase tracking-wider text-[#94a3b8] mb-1">
+            <label className="block text-[11px] font-semibold uppercase tracking-wider text-text-secondary mb-1">
               Candle Interval
             </label>
             <select
               value={interval}
               onChange={(e) => setInterval(e.target.value)}
-              className="w-full rounded-lg border border-[#2d3748] bg-[#111827] px-3 py-2 text-xs font-semibold text-[#f8fafc] focus:border-[#00d4aa] focus:outline-none"
+              className="w-full rounded-lg border border-border bg-bg-secondary px-3 py-2 text-xs font-semibold text-text-primary focus:border-profit focus:outline-none"
             >
               {INTERVALS.map((iv) => (
                 <option key={iv} value={iv}>
@@ -225,7 +227,7 @@ export function Backtesting() {
           </div>
 
           <div>
-            <label className="block text-[11px] font-semibold uppercase tracking-wider text-[#94a3b8] mb-1">
+            <label className="block text-[11px] font-semibold uppercase tracking-wider text-text-secondary mb-1">
               Min Confluence Score ({minScore}/15)
             </label>
             <input
@@ -234,12 +236,12 @@ export function Backtesting() {
               max={13}
               value={minScore}
               onChange={(e) => setMinScore(Number(e.target.value))}
-              className="w-full accent-[#00d4aa] mt-2"
+              className="w-full accent-profit mt-2"
             />
           </div>
 
           <div>
-            <label className="block text-[11px] font-semibold uppercase tracking-wider text-[#94a3b8] mb-1">
+            <label className="block text-[11px] font-semibold uppercase tracking-wider text-text-secondary mb-1">
               Initial Capital (₹)
             </label>
             <input
@@ -248,13 +250,13 @@ export function Backtesting() {
               step={10000}
               value={initialCapital}
               onChange={(e) => setInitialCapital(Number(e.target.value) || 1000000)}
-              className="w-full rounded-lg border border-[#2d3748] bg-[#111827] px-3 py-2 text-xs font-semibold text-[#f8fafc] focus:border-[#00d4aa] focus:outline-none"
+              className="w-full rounded-lg border border-border bg-bg-secondary px-3 py-2 text-xs font-semibold text-text-primary focus:border-profit focus:outline-none"
             />
           </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
-          <span className="text-[11px] text-[#64748b] mr-1">Presets:</span>
+          <span className="text-[11px] text-text-muted mr-1">Presets:</span>
           {PRESET_SYMBOLS.map((sym) => (
             <button
               key={sym}
@@ -263,8 +265,8 @@ export function Backtesting() {
               className={cn(
                 'rounded-md border px-2.5 py-1 text-[11px] font-semibold transition-colors cursor-pointer',
                 symbol === sym
-                  ? 'border-[#00d4aa]/50 bg-[#00d4aa]/15 text-[#00d4aa]'
-                  : 'border-[#2d3748] bg-[#111827] text-[#94a3b8] hover:text-[#f8fafc]'
+                  ? 'border-profit/50 bg-profit/15 text-profit'
+                  : 'border-border bg-bg-secondary text-text-secondary hover:text-text-primary'
               )}
             >
               {sym}
@@ -274,18 +276,18 @@ export function Backtesting() {
       </form>
 
       {runBacktest.isError && (
-        <div className="rounded-xl border border-[#ff6b6b]/40 bg-[#ff6b6b]/10 p-4 text-xs text-[#ff6b6b]">
+        <div className="rounded-xl border border-loss/40 bg-loss/10 p-4 text-xs text-loss">
           Backtest failed: {runBacktest.error instanceof Error ? runBacktest.error.message : 'Unable to execute simulation.'}
         </div>
       )}
 
       {!result && !runBacktest.isPending && !runBacktest.isError && (
-        <div className="rounded-xl border border-dashed border-[#2d3748] bg-[#111827]/70 p-10 text-center">
-          <Activity className="h-10 w-10 text-[#4ecdc4] mx-auto mb-3 opacity-80" />
-          <h3 className="text-sm font-bold text-[#f8fafc]">Ready to Simulate Historical Performance</h3>
-          <p className="mt-1 text-xs text-[#94a3b8] max-w-lg mx-auto">
+        <div className="rounded-xl border border-dashed border-border bg-bg-secondary/70 p-10 text-center">
+          <Activity className="h-10 w-10 text-accent mx-auto mb-3 opacity-80" />
+          <h3 className="text-sm font-bold text-text-primary">Ready to Simulate Historical Performance</h3>
+          <p className="mt-1 text-xs text-text-secondary max-w-lg mx-auto">
             Select a symbol, timeframe, and minimum Confluence threshold above, then click{' '}
-            <strong className="text-[#00d4aa]">Run Backtest</strong> to evaluate win rate, Sharpe ratio, alpha vs Buy & Hold, and max drawdown.
+            <strong className="text-profit">Run Backtest</strong> to evaluate win rate, Sharpe ratio, alpha vs Buy & Hold, and max drawdown.
           </p>
         </div>
       )}
@@ -355,13 +357,13 @@ export function Backtesting() {
           </div>
 
           {/* Equity Curve Chart */}
-          <div className="rounded-xl border border-[#2d3748] bg-[#1a1f2e] p-5 shadow-lg">
+          <div className="rounded-xl border border-border bg-bg-card p-5 shadow-lg">
             <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
               <div>
-                <h3 className="text-sm font-bold text-[#f8fafc]">
+                <h3 className="text-sm font-bold text-text-primary">
                   Equity Curve vs Buy & Hold ({result?.symbol})
                 </h3>
-                <p className="text-xs text-[#94a3b8]">
+                <p className="text-xs text-text-secondary">
                   Final Capital: {result ? formatCurrency(result.final_capital) : '—'}
                 </p>
               </div>
@@ -378,19 +380,19 @@ export function Backtesting() {
                   >
                     <defs>
                       <linearGradient id="btStrategyGrad" x1="0" y1="0" x2="0" y2="1">
-                        <stop offset="5%" stopColor="#00d4aa" stopOpacity={0.35} />
-                        <stop offset="95%" stopColor="#00d4aa" stopOpacity={0.02} />
+                        <stop offset="5%" stopColor={chartTheme.profit} stopOpacity={0.35} />
+                        <stop offset="95%" stopColor={chartTheme.profit} stopOpacity={0.02} />
                       </linearGradient>
                     </defs>
-                    <CartesianGrid stroke="#2d3748" strokeDasharray="3 3" strokeOpacity={0.45} />
+                    <CartesianGrid stroke={chartTheme.border} strokeDasharray="3 3" strokeOpacity={0.45} />
                     <XAxis
                       dataKey="date"
-                      tick={{ fill: '#94a3b8', fontSize: 11 }}
+                      tick={{ fill: chartTheme.textSecondary, fontSize: 11 }}
                       tickLine={false}
                       minTickGap={30}
                     />
                     <YAxis
-                      tick={{ fill: '#94a3b8', fontSize: 11 }}
+                      tick={{ fill: chartTheme.textSecondary, fontSize: 11 }}
                       tickLine={false}
                       axisLine={false}
                       domain={['auto', 'auto']}
@@ -398,19 +400,20 @@ export function Backtesting() {
                     />
                     <Tooltip
                       contentStyle={{
-                        backgroundColor: '#111827',
-                        borderColor: '#2d3748',
+                        backgroundColor: chartTheme.bgSecondary,
+                        borderColor: chartTheme.border,
                         borderRadius: '10px',
                         fontSize: '12px',
+                        color: chartTheme.textPrimary,
                       }}
                       formatter={(val: unknown) => formatCurrency(Number(val))}
                     />
-                    <Legend wrapperStyle={{ fontSize: '12px' }} />
+                    <Legend wrapperStyle={{ fontSize: '12px', color: chartTheme.textSecondary }} />
                     <Area
                       type="monotone"
                       dataKey="equity"
                       name="Confluence Strategy"
-                      stroke="#00d4aa"
+                      stroke={chartTheme.profit}
                       strokeWidth={2}
                       fill="url(#btStrategyGrad)"
                     />
@@ -418,7 +421,7 @@ export function Backtesting() {
                       type="monotone"
                       dataKey="buy_hold_equity"
                       name="Buy & Hold Benchmark"
-                      stroke="#94a3b8"
+                      stroke={chartTheme.textSecondary}
                       strokeDasharray="4 4"
                       strokeWidth={1.5}
                       fill="none"
@@ -430,8 +433,8 @@ export function Backtesting() {
           </div>
 
           {/* Simulated Trades Table */}
-          <div className="rounded-xl border border-[#2d3748] bg-[#1a1f2e] p-5 shadow-lg space-y-3">
-            <h3 className="text-sm font-bold text-[#f8fafc]">
+          <div className="rounded-xl border border-border bg-bg-card p-5 shadow-lg space-y-3">
+            <h3 className="text-sm font-bold text-text-primary">
               Simulated Trade Executions ({result?.trades.length ?? 0})
             </h3>
             <DataTable

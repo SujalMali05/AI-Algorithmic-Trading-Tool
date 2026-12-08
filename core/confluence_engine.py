@@ -921,12 +921,27 @@ class ConfluenceEngine:
             if "Volume" not in df.columns or df["Volume"].dropna().empty:
                 return SignalDetail(name=name, signal="NEUTRAL", score=0, max_score=2, description="Volume data not available.")
 
-            vol_series = df["Volume"]
+            vol_series = pd.to_numeric(df["Volume"], errors="coerce")
             close_series = df["Close"]
 
-            latest_vol = float(vol_series.iloc[-1])
+            latest_vol = float(vol_series.iloc[-1]) if pd.notna(vol_series.iloc[-1]) else 0.0
+            # Live forming intraday candles on Yahoo/MCX feeds frequently report 0 volume
+            # before bar close; fall back cleanly to the latest completed bar if non-zero.
+            if latest_vol <= 0 and len(vol_series) >= 2 and pd.notna(vol_series.iloc[-2]) and float(vol_series.iloc[-2]) > 0:
+                latest_vol = float(vol_series.iloc[-2])
+
+            non_zero_bars = int((vol_series.tail(20) > 0).sum())
             vol_sma = float(df["Volume_SMA"].iloc[-1]) if "Volume_SMA" in df.columns else float(vol_series.rolling(20, min_periods=5).mean().iloc[-1])
-            vol_ratio = (latest_vol / vol_sma) if vol_sma > 0 else 1.0
+            if pd.isna(vol_sma) or vol_sma <= 0 or latest_vol <= 0 or non_zero_bars < 5:
+                return SignalDetail(
+                    name=name,
+                    signal="NEUTRAL",
+                    score=0,
+                    max_score=2,
+                    description="Volume data unavailable or zero on feed — volume layer neutral."
+                )
+
+            vol_ratio = latest_vol / vol_sma
 
             # OBV slope over last 3 candles
             obv_rising = False
@@ -967,7 +982,7 @@ class ConfluenceEngine:
                     description=f"Bullish volume divergence: Price declining on low volume ({vol_ratio:.1f}x SMA) with accumulation."
                 )
 
-            # Bullish Volume Confirmation (require genuine above-average participation >= 1.2x SMA)
+            # Bullish Volume Confirmation (+2 institutional surge, +1 VWAP+OBV or >=1.2x VWAP)
             if vol_ratio >= 1.5 and above_vwap and obv_rising:
                 return SignalDetail(
                     name=name,
@@ -976,16 +991,16 @@ class ConfluenceEngine:
                     max_score=2,
                     description=f"Strong institutional volume ({vol_ratio:.1f}x 20SMA) + price above VWAP + rising OBV."
                 )
-            elif vol_ratio >= 1.2 and above_vwap and obv_rising:
+            elif (vol_ratio >= 1.2 and above_vwap) or (above_vwap and obv_rising):
                 return SignalDetail(
                     name=name,
                     signal="BULLISH",
                     score=1,
                     max_score=2,
-                    description=f"Moderate volume confirmation ({vol_ratio:.1f}x 20SMA) with price above VWAP and rising OBV."
+                    description=f"Moderate volume confirmation ({vol_ratio:.1f}x 20SMA) with price above VWAP."
                 )
 
-            # Bearish Volume Confirmation (require genuine above-average participation >= 1.2x SMA)
+            # Bearish Volume Confirmation (+2 institutional surge, +1 VWAP+OBV or >=1.2x VWAP)
             elif vol_ratio >= 1.5 and below_vwap and obv_falling:
                 return SignalDetail(
                     name=name,
@@ -994,13 +1009,13 @@ class ConfluenceEngine:
                     max_score=2,
                     description=f"Heavy distribution volume ({vol_ratio:.1f}x 20SMA) + price below VWAP + falling OBV."
                 )
-            elif vol_ratio >= 1.2 and below_vwap and obv_falling:
+            elif (vol_ratio >= 1.2 and below_vwap) or (below_vwap and obv_falling):
                 return SignalDetail(
                     name=name,
                     signal="BEARISH",
                     score=1,
                     max_score=2,
-                    description=f"Moderate selling pressure ({vol_ratio:.1f}x 20SMA) with price below VWAP and falling OBV."
+                    description=f"Moderate selling pressure ({vol_ratio:.1f}x 20SMA) with price below VWAP."
                 )
 
             # Neutral
@@ -1135,22 +1150,44 @@ class ConfluenceEngine:
                         res = self.pattern_detector.analyze(df_pat)
                         chart_pats = res.get("chart_patterns", [])
                     if chart_pats:
-                        top = chart_pats[0]
-                        p_name = getattr(top, "name", str(top))
-                        p_conf = getattr(top, "confidence", 80.0)
-                        p_lower = p_name.lower()
-                        is_bull = any(x in p_lower for x in ["bottom", "bull", "ascending", "inverse", "cup"])
-                        is_bear = any(x in p_lower for x in ["top", "bear", "descending", "head and shoulders"])
+                        curr_close = float(df_pat["Close"].iloc[-1])
+                        confirmed_pats = []
+                        for cp in chart_pats:
+                            p_name = getattr(cp, "name", str(cp))
+                            p_desc = str(getattr(cp, "description", "") or "")
+                            p_lower = p_name.lower()
+                            is_bull = any(x in p_lower for x in ["bottom", "bull", "ascending", "inverse", "cup"])
+                            is_bear = any(x in p_lower for x in ["top", "bear", "descending", "head and shoulders"])
+                            brk_lvl = getattr(cp, "breakout_level", None)
+                            if "awaiting" in p_desc.lower():
+                                # Verify price actually crossed breakout level before treating as confirmed
+                                if brk_lvl and float(brk_lvl) > 0:
+                                    if is_bull and curr_close < float(brk_lvl):
+                                        continue
+                                    if is_bear and curr_close > float(brk_lvl):
+                                        continue
+                                else:
+                                    continue
+                            confirmed_pats.append((cp, is_bull, is_bear))
 
-                        sig = "BULLISH" if is_bull else ("BEARISH" if is_bear else "NEUTRAL")
-                        score = 2 if p_conf >= 70.0 else 1
-                        return SignalDetail(
-                            name=name,
-                            signal=sig,
-                            score=score,
-                            max_score=2,
-                            description=f"Confirmed {p_name} ({p_conf:.0f}% confidence)."
-                        )
+                        if confirmed_pats:
+                            # If conflicting confirmed patterns exist at the same confidence tier, skip biased score
+                            has_bull = any(b for _, b, _ in confirmed_pats)
+                            has_bear = any(r for _, _, r in confirmed_pats)
+                            if not (has_bull and has_bear):
+                                top, is_bull, is_bear = confirmed_pats[0]
+                                p_name = getattr(top, "name", str(top))
+                                raw_conf = float(getattr(top, "confidence", 0.80) or 0.80)
+                                conf_pct = raw_conf * 100.0 if raw_conf <= 1.0 else raw_conf
+                                sig = "BULLISH" if is_bull else ("BEARISH" if is_bear else "NEUTRAL")
+                                score = 2 if conf_pct >= 70.0 else 1
+                                return SignalDetail(
+                                    name=name,
+                                    signal=sig,
+                                    score=score,
+                                    max_score=2,
+                                    description=f"Confirmed {p_name} ({conf_pct:.0f}% confidence)."
+                                )
                 except Exception as e:
                     logger.debug(f"PatternDetector analyze failed ({e}), falling back to built-in.")
 
@@ -1339,6 +1376,7 @@ class ConfluenceEngine:
         bullish_score = 0
         bearish_score = 0
         primary_dir = "NEUTRAL"
+        regime_dir = "NEUTRAL"
 
         for s in signal_details:
             if s.signal == "BULLISH":
@@ -1348,6 +1386,8 @@ class ConfluenceEngine:
 
             if s.name == "Primary Timeframe Signal":
                 primary_dir = s.signal
+            elif s.name == "Market Regime":
+                regime_dir = s.signal
 
         # Clear directional majority
         if bullish_score > bearish_score and bullish_score >= 3:
@@ -1355,10 +1395,15 @@ class ConfluenceEngine:
         elif bearish_score > bullish_score and bearish_score >= 3:
             return "SHORT"
 
-        # If close, check primary timeframe indicator
-        if primary_dir == "BULLISH" and bullish_score >= bearish_score:
+        # Break close votes using Primary Signal, then Market Regime
+        if primary_dir == "BULLISH" and bullish_score >= bearish_score and bullish_score >= 2:
             return "LONG"
-        elif primary_dir == "BEARISH" and bearish_score >= bullish_score:
+        elif primary_dir == "BEARISH" and bearish_score >= bullish_score and bearish_score >= 2:
+            return "SHORT"
+
+        if regime_dir == "BULLISH" and bullish_score >= bearish_score and bullish_score >= 2:
+            return "LONG"
+        elif regime_dir == "BEARISH" and bearish_score >= bullish_score and bearish_score >= 2:
             return "SHORT"
 
         return "NONE"
@@ -1592,14 +1637,18 @@ class ConfluenceEngine:
         bar_hour_ist: Optional[int] = None,
         bar_minute_ist: int = 0,
         is_mcx: bool = False,
+        breadth_score: Optional[float] = None,
     ) -> Tuple[bool, str]:
         """
         Shared directional entry quality gate used by both AutoTrader and Backtester:
-        1. Counter-trend setups vs Higher Timeframe (1d) on intraday require Grade A (>= 10/15).
-        2. Sideways/Ranging or Volatile Chop intraday regimes require Score >= 9/15;
-           Extreme Volatility requires Score >= 11/15.
-        3. MCX commodities during low-liquidity morning chop (< 14:00 IST) require Score >= 9/15
-           and pause new intraday entries after 22:45 IST before the 23:30 IST close.
+        1. Counter-trend setups vs Higher Timeframe (1d) on intraday require Score >= 8/15
+           unless Index Constituent Breadth strongly confirms the intraday move (>= ±40%).
+        2. Sideways/Ranging or Volatile Chop intraday regimes require Score >= 8/15;
+           Extreme Volatility requires Score >= 9/15.
+        3. Equity & Index F&O skip the noisy 09:15–09:29 IST opening range and block new entries
+           after 15:10 IST (ahead of 15:15/15:25 square-off).
+        4. MCX commodities during low-liquidity morning chop (< 14:00 IST) require Score >= 8/15
+           and pause new intraday entries at >= 23:00 IST (ahead of 23:25 square-off).
         """
         score = int(effective_score if effective_score is not None else getattr(decision, "confluence_score", 0))
         direction = str(getattr(decision, "direction", "NONE"))
@@ -1609,22 +1658,37 @@ class ConfluenceEngine:
         if not is_intraday:
             return True, ""
 
+        if bar_hour_ist is not None:
+            if is_mcx:
+                if bar_hour_ist >= 23:
+                    return False, "MCX late-session cutoff (>= 23:00 IST)"
+            else:
+                if (bar_hour_ist == 9 and bar_minute_ist < 30) or bar_hour_ist < 9:
+                    return False, "NSE/BSE opening range guard (< 09:30 IST)"
+                if (bar_hour_ist == 15 and bar_minute_ist >= 10) or bar_hour_ist >= 16:
+                    return False, "NSE/BSE late-session cutoff (>= 15:10 IST)"
+
+        breadth_confirms = (
+            breadth_score is not None
+            and (
+                (direction == "LONG" and float(breadth_score) >= 40.0)
+                or (direction == "SHORT" and float(breadth_score) <= -40.0)
+            )
+        )
+
         warnings = getattr(decision, "warnings", []) or []
         is_counter_trend = any("Counter-trend setup" in str(w) for w in warnings)
-        if is_counter_trend and score < 10:
-            return False, f"Counter-trend vs 1D HTF blocked (Score {score}/15 < 10)"
+        if is_counter_trend and not breadth_confirms and score < 8:
+            return False, f"Counter-trend vs 1D HTF blocked (Score {score}/15 < 8)"
 
         regime_up = str(getattr(decision, "market_regime", "") or "").upper()
-        if "EXTREME" in regime_up and score < 11:
-            return False, f"Extreme Volatility blocked (Score {score}/15 < 11)"
-        if ("RANGING" in regime_up or "SIDEWAYS" in regime_up or "CHOP" in regime_up) and score < 9:
-            return False, f"{getattr(decision, 'market_regime', 'Choppy')} regime blocked (Score {score}/15 < 9)"
+        if "EXTREME" in regime_up and score < 9:
+            return False, f"Extreme Volatility blocked (Score {score}/15 < 9)"
+        if ("RANGING" in regime_up or "SIDEWAYS" in regime_up or "CHOP" in regime_up) and score < 8:
+            return False, f"{getattr(decision, 'market_regime', 'Choppy')} regime blocked (Score {score}/15 < 8)"
 
-        if is_mcx and bar_hour_ist is not None:
-            if (bar_hour_ist == 22 and bar_minute_ist >= 45) or bar_hour_ist >= 23:
-                return False, "MCX late-session cutoff (>= 22:45 IST)"
-            if bar_hour_ist < 14 and score < 9:
-                return False, f"MCX morning low-liquidity (< 14:00 IST) requires Score >= 9 (got {score}/15)"
+        if is_mcx and bar_hour_ist is not None and bar_hour_ist < 14 and score < 8:
+            return False, f"MCX morning low-liquidity (< 14:00 IST) requires Score >= 8 (got {score}/15)"
 
         return True, ""
 

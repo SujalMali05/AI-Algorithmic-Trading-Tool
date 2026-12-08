@@ -27,17 +27,25 @@ import type {
   StockAnalysisData,
   StockCandles,
   StockPrice,
+  TradingEnvId,
+  TradingEnvironmentSummary,
 } from '../types/trading';
 
 const API_BASE = (import.meta.env.VITE_API_BASE as string | undefined) || '';
 
-async function fetchJson<T>(path: string, init?: RequestInit): Promise<T> {
+async function fetchJson<T>(
+  path: string,
+  init?: RequestInit,
+  envOverride?: TradingEnvId
+): Promise<T> {
+  const activeEnv = envOverride ?? useStore.getState().activeEnv;
   const res = await fetch(`${API_BASE}${path}`, {
+    ...init,
     headers: {
       'Content-Type': 'application/json',
+      'X-Trading-Env': activeEnv,
       ...(init?.headers || {}),
     },
-    ...init,
   });
 
   if (!res.ok) {
@@ -54,66 +62,82 @@ async function fetchJson<T>(path: string, init?: RequestInit): Promise<T> {
   return (await res.json()) as T;
 }
 
+export function useEnvironments() {
+  return useQuery<TradingEnvironmentSummary[]>({
+    queryKey: ['environments'],
+    queryFn: () => fetchJson<TradingEnvironmentSummary[]>('/api/environments'),
+    refetchInterval: 10000,
+  });
+}
+
 export function usePortfolio() {
+  const activeEnv = useStore((s) => s.activeEnv);
   return useQuery<PortfolioSnapshot>({
-    queryKey: ['portfolio'],
-    queryFn: () => fetchJson<PortfolioSnapshot>('/api/portfolio'),
+    queryKey: ['portfolio', activeEnv],
+    queryFn: () => fetchJson<PortfolioSnapshot>('/api/portfolio', undefined, activeEnv),
     refetchInterval: 15000,
   });
 }
 
 export function useOpenPositions() {
+  const activeEnv = useStore((s) => s.activeEnv);
   return useQuery<Position[]>({
-    queryKey: ['positions', 'open'],
-    queryFn: () => fetchJson<Position[]>('/api/positions/open'),
+    queryKey: ['positions', 'open', activeEnv],
+    queryFn: () => fetchJson<Position[]>('/api/positions/open', undefined, activeEnv),
     refetchInterval: 15000,
   });
 }
 
 export function useClosedPositions(limit = 200) {
+  const activeEnv = useStore((s) => s.activeEnv);
   return useQuery<Position[]>({
-    queryKey: ['positions', 'closed', limit],
-    queryFn: () => fetchJson<Position[]>(`/api/positions/closed?limit=${limit}`),
+    queryKey: ['positions', 'closed', activeEnv, limit],
+    queryFn: () => fetchJson<Position[]>(`/api/positions/closed?limit=${limit}`, undefined, activeEnv),
     refetchInterval: 30000,
   });
 }
 
 export function useOrders(limit = 200) {
+  const activeEnv = useStore((s) => s.activeEnv);
   return useQuery<Order[]>({
-    queryKey: ['orders', limit],
-    queryFn: () => fetchJson<Order[]>(`/api/orders?limit=${limit}`),
+    queryKey: ['orders', activeEnv, limit],
+    queryFn: () => fetchJson<Order[]>(`/api/orders?limit=${limit}`, undefined, activeEnv),
     refetchInterval: 30000,
   });
 }
 
 export function useStats() {
+  const activeEnv = useStore((s) => s.activeEnv);
   return useQuery<PerformanceStats>({
-    queryKey: ['stats'],
-    queryFn: () => fetchJson<PerformanceStats>('/api/stats'),
+    queryKey: ['stats', activeEnv],
+    queryFn: () => fetchJson<PerformanceStats>('/api/stats', undefined, activeEnv),
     refetchInterval: 30000,
   });
 }
 
 export function useEquityCurve() {
+  const activeEnv = useStore((s) => s.activeEnv);
   return useQuery<EquityCurvePoint[]>({
-    queryKey: ['equity-curve'],
-    queryFn: () => fetchJson<EquityCurvePoint[]>('/api/equity-curve'),
+    queryKey: ['equity-curve', activeEnv],
+    queryFn: () => fetchJson<EquityCurvePoint[]>('/api/equity-curve', undefined, activeEnv),
     refetchInterval: 30000,
   });
 }
 
 export function useBotStatus() {
+  const activeEnv = useStore((s) => s.activeEnv);
   return useQuery<BotStatus>({
-    queryKey: ['bot', 'status'],
-    queryFn: () => fetchJson<BotStatus>('/api/bot/status'),
+    queryKey: ['bot', 'status', activeEnv],
+    queryFn: () => fetchJson<BotStatus>('/api/bot/status', undefined, activeEnv),
     refetchInterval: 15000,
   });
 }
 
 export function useBotLogs(limit = 200) {
+  const activeEnv = useStore((s) => s.activeEnv);
   return useQuery<BotLogEntry[]>({
-    queryKey: ['bot', 'logs', limit],
-    queryFn: () => fetchJson<BotLogEntry[]>(`/api/bot/logs?limit=${limit}`),
+    queryKey: ['bot', 'logs', activeEnv, limit],
+    queryFn: () => fetchJson<BotLogEntry[]>(`/api/bot/logs?limit=${limit}`, undefined, activeEnv),
     refetchInterval: 15000,
   });
 }
@@ -172,16 +196,22 @@ export function useStockCandles(
 
 export function useStartBot() {
   const queryClient = useQueryClient();
+  const activeEnv = useStore((s) => s.activeEnv);
   const setBotStatus = useStore((s) => s.setBotStatus);
   const addToast = useStore((s) => s.addToast);
 
-  return useMutation<BotActionResponse, Error>({
-    mutationFn: () => fetchJson<BotActionResponse>('/api/bot/start', { method: 'POST' }),
-    onSuccess: (data) => {
-      setBotStatus(data.bot_status);
-      queryClient.setQueryData(['bot', 'status'], data.bot_status);
+  return useMutation<BotActionResponse, Error, TradingEnvId | void>({
+    mutationFn: (targetEnv) =>
+      fetchJson<BotActionResponse>('/api/bot/start', { method: 'POST' }, targetEnv || activeEnv),
+    onSuccess: (data, targetEnv) => {
+      const envId = targetEnv || activeEnv;
+      if (envId === activeEnv) {
+        setBotStatus(data.bot_status);
+      }
+      queryClient.setQueryData(['bot', 'status', envId], data.bot_status);
+      queryClient.invalidateQueries({ queryKey: ['environments'] });
       addToast({
-        title: 'AutoTrader Activated',
+        title: `AutoTrader Activated (${envId.toUpperCase()})`,
         description: data.message,
         variant: 'profit',
       });
@@ -198,16 +228,22 @@ export function useStartBot() {
 
 export function useStopBot() {
   const queryClient = useQueryClient();
+  const activeEnv = useStore((s) => s.activeEnv);
   const setBotStatus = useStore((s) => s.setBotStatus);
   const addToast = useStore((s) => s.addToast);
 
-  return useMutation<BotActionResponse, Error>({
-    mutationFn: () => fetchJson<BotActionResponse>('/api/bot/stop', { method: 'POST' }),
-    onSuccess: (data) => {
-      setBotStatus(data.bot_status);
-      queryClient.setQueryData(['bot', 'status'], data.bot_status);
+  return useMutation<BotActionResponse, Error, TradingEnvId | void>({
+    mutationFn: (targetEnv) =>
+      fetchJson<BotActionResponse>('/api/bot/stop', { method: 'POST' }, targetEnv || activeEnv),
+    onSuccess: (data, targetEnv) => {
+      const envId = targetEnv || activeEnv;
+      if (envId === activeEnv) {
+        setBotStatus(data.bot_status);
+      }
+      queryClient.setQueryData(['bot', 'status', envId], data.bot_status);
+      queryClient.invalidateQueries({ queryKey: ['environments'] });
       addToast({
-        title: 'AutoTrader Paused',
+        title: `AutoTrader Paused (${envId.toUpperCase()})`,
         description: data.message,
         variant: 'warning',
       });
@@ -222,20 +258,60 @@ export function useStopBot() {
   });
 }
 
+export function useResetTestEnvironment() {
+  const queryClient = useQueryClient();
+  const activeEnv = useStore((s) => s.activeEnv);
+  const addToast = useStore((s) => s.addToast);
+
+  return useMutation<ActionResponse, Error, TradingEnvId>({
+    mutationFn: (targetEnv) =>
+      fetchJson<ActionResponse>('/api/paper/reset', { method: 'POST' }, targetEnv),
+    onSuccess: (data, targetEnv) => {
+      queryClient.invalidateQueries({ queryKey: ['environments'] });
+      queryClient.invalidateQueries({ queryKey: ['portfolio', targetEnv] });
+      queryClient.invalidateQueries({ queryKey: ['positions', 'open', targetEnv] });
+      queryClient.invalidateQueries({ queryKey: ['positions', 'closed', targetEnv] });
+      queryClient.invalidateQueries({ queryKey: ['orders', targetEnv] });
+      queryClient.invalidateQueries({ queryKey: ['stats', targetEnv] });
+      queryClient.invalidateQueries({ queryKey: ['equity-curve', targetEnv] });
+      queryClient.invalidateQueries({ queryKey: ['bot', 'status', targetEnv] });
+      queryClient.invalidateQueries({ queryKey: ['bot', 'logs', targetEnv] });
+      if (targetEnv === activeEnv) {
+        useStore.getState().setActiveEnv(targetEnv);
+      }
+      addToast({
+        title: `Environment Reset (${targetEnv.toUpperCase()})`,
+        description: data.message,
+        variant: 'info',
+      });
+    },
+    onError: (err) => {
+      addToast({
+        title: 'Reset Failed',
+        description: err.message,
+        variant: 'loss',
+      });
+    },
+  });
+}
+
 export function useScanOnce() {
   const queryClient = useQueryClient();
+  const activeEnv = useStore((s) => s.activeEnv);
   const setBotStatus = useStore((s) => s.setBotStatus);
   const addToast = useStore((s) => s.addToast);
 
   return useMutation<BotScanResponse, Error>({
-    mutationFn: () => fetchJson<BotScanResponse>('/api/bot/scan', { method: 'POST' }),
+    mutationFn: () => fetchJson<BotScanResponse>('/api/bot/scan', { method: 'POST' }, activeEnv),
     onSuccess: (data) => {
       setBotStatus(data.bot_status);
-      queryClient.setQueryData(['bot', 'status'], data.bot_status);
-      queryClient.invalidateQueries({ queryKey: ['portfolio'] });
-      queryClient.invalidateQueries({ queryKey: ['positions'] });
-      queryClient.invalidateQueries({ queryKey: ['orders'] });
-      queryClient.invalidateQueries({ queryKey: ['bot', 'logs'] });
+      queryClient.setQueryData(['bot', 'status', activeEnv], data.bot_status);
+      queryClient.invalidateQueries({ queryKey: ['portfolio', activeEnv] });
+      queryClient.invalidateQueries({ queryKey: ['positions', 'open', activeEnv] });
+      queryClient.invalidateQueries({ queryKey: ['positions', 'closed', activeEnv] });
+      queryClient.invalidateQueries({ queryKey: ['orders', activeEnv] });
+      queryClient.invalidateQueries({ queryKey: ['bot', 'logs', activeEnv] });
+      queryClient.invalidateQueries({ queryKey: ['environments'] });
       addToast({
         title: `Scan Complete (${data.status})`,
         description: `New trades: ${data.trades_placed} · Closed: ${data.closed}`,
@@ -254,20 +330,26 @@ export function useScanOnce() {
 
 export function useUpdateConfig() {
   const queryClient = useQueryClient();
+  const activeEnv = useStore((s) => s.activeEnv);
   const setBotStatus = useStore((s) => s.setBotStatus);
   const addToast = useStore((s) => s.addToast);
 
   return useMutation<BotConfigUpdateResponse, Error, AutoTraderConfigUpdate>({
     mutationFn: (payload) =>
-      fetchJson<BotConfigUpdateResponse>('/api/bot/config', {
-        method: 'PUT',
-        body: JSON.stringify(payload),
-      }),
+      fetchJson<BotConfigUpdateResponse>(
+        '/api/bot/config',
+        {
+          method: 'PUT',
+          body: JSON.stringify(payload),
+        },
+        activeEnv
+      ),
     onSuccess: (data) => {
       setBotStatus(data.bot_status);
-      queryClient.setQueryData(['bot', 'status'], data.bot_status);
+      queryClient.setQueryData(['bot', 'status', activeEnv], data.bot_status);
+      queryClient.invalidateQueries({ queryKey: ['environments'] });
       addToast({
-        title: 'Configuration Saved',
+        title: `Configuration Saved (${activeEnv.toUpperCase()})`,
         description: data.message,
         variant: 'profit',
       });
@@ -284,14 +366,15 @@ export function useUpdateConfig() {
 
 export function useClearBotLogs() {
   const queryClient = useQueryClient();
+  const activeEnv = useStore((s) => s.activeEnv);
   const setLogs = useStore((s) => s.setLogs);
   const addToast = useStore((s) => s.addToast);
 
   return useMutation<ActionResponse, Error>({
-    mutationFn: () => fetchJson<ActionResponse>('/api/bot/logs', { method: 'DELETE' }),
+    mutationFn: () => fetchJson<ActionResponse>('/api/bot/logs', { method: 'DELETE' }, activeEnv),
     onSuccess: (data) => {
       setLogs([]);
-      queryClient.setQueryData(['bot', 'logs', 200], []);
+      queryClient.setQueryData(['bot', 'logs', activeEnv, 200], []);
       addToast({
         title: 'Console Cleared',
         description: data.message,
@@ -314,20 +397,26 @@ export async function fetchStockQuoteDirect(symbol: string): Promise<StockPrice>
 
 export function usePlaceManualOrder() {
   const queryClient = useQueryClient();
+  const activeEnv = useStore((s) => s.activeEnv);
   const addToast = useStore((s) => s.addToast);
 
   return useMutation<Order, Error, ManualOrderPayload>({
     mutationFn: (payload) =>
-      fetchJson<Order>('/api/orders', {
-        method: 'POST',
-        body: JSON.stringify(payload),
-      }),
+      fetchJson<Order>(
+        '/api/orders',
+        {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        },
+        activeEnv
+      ),
     onSuccess: (order) => {
-      queryClient.invalidateQueries({ queryKey: ['portfolio'] });
-      queryClient.invalidateQueries({ queryKey: ['positions'] });
-      queryClient.invalidateQueries({ queryKey: ['orders'] });
+      queryClient.invalidateQueries({ queryKey: ['portfolio', activeEnv] });
+      queryClient.invalidateQueries({ queryKey: ['positions', 'open', activeEnv] });
+      queryClient.invalidateQueries({ queryKey: ['orders', activeEnv] });
+      queryClient.invalidateQueries({ queryKey: ['environments'] });
       addToast({
-        title: `Order Executed: ${order.symbol}`,
+        title: `Order Executed (${activeEnv.toUpperCase()}): ${order.symbol}`,
         description: `${order.side} ${order.quantity} @ ${formatCurrency(order.filled_price || order.price)}`,
         variant: 'profit',
       });
@@ -344,19 +433,26 @@ export function usePlaceManualOrder() {
 
 export function useClosePosition() {
   const queryClient = useQueryClient();
+  const activeEnv = useStore((s) => s.activeEnv);
   const addToast = useStore((s) => s.addToast);
 
   return useMutation<ClosePositionResponse, Error, ClosePositionPayload>({
     mutationFn: ({ positionId, ...body }) =>
-      fetchJson<ClosePositionResponse>(`/api/positions/${positionId}/close`, {
-        method: 'POST',
-        body: JSON.stringify(body),
-      }),
+      fetchJson<ClosePositionResponse>(
+        `/api/positions/${positionId}/close`,
+        {
+          method: 'POST',
+          body: JSON.stringify(body),
+        },
+        activeEnv
+      ),
     onSuccess: (res) => {
-      queryClient.invalidateQueries({ queryKey: ['portfolio'] });
-      queryClient.invalidateQueries({ queryKey: ['positions'] });
-      queryClient.invalidateQueries({ queryKey: ['orders'] });
-      queryClient.invalidateQueries({ queryKey: ['stats'] });
+      queryClient.invalidateQueries({ queryKey: ['portfolio', activeEnv] });
+      queryClient.invalidateQueries({ queryKey: ['positions', 'open', activeEnv] });
+      queryClient.invalidateQueries({ queryKey: ['positions', 'closed', activeEnv] });
+      queryClient.invalidateQueries({ queryKey: ['orders', activeEnv] });
+      queryClient.invalidateQueries({ queryKey: ['stats', activeEnv] });
+      queryClient.invalidateQueries({ queryKey: ['environments'] });
       addToast({
         title: `Position Closed: ${res.symbol}`,
         description: `${res.quantity} qty @ ${formatCurrency(res.exit_price)} · P&L: ${formatCurrency(res.pnl, true)}`,
